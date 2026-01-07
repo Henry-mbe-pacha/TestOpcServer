@@ -1,0 +1,60 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- OPC UA Library - Opc.UaFx by Traeger -->
+		<Reference Include="Opc.UaFx.Advanced">
+			<HintPath>..\lib\Opc.UaFx.Advanced.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<!-- Dependencies -->
+		<Reference Include="BouncyCastle.Crypto">
+			<HintPath>..\lib\BouncyCastle.Crypto.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="Newtonsoft.Json">
+			<HintPath>..\lib\Newtonsoft.Json.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="System.Management">
+			<HintPath>..\lib\System.Management.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="System.Memory">
+			<HintPath>..\lib\System.Memory.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="System.Reflection.Emit">
+			<HintPath>..\lib\System.Reflection.Emit.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="System.ServiceModel.Primitives">
+			<HintPath>..\lib\System.ServiceModel.Primitives.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<!-- Windows-specific dependencies -->
+		<Reference Include="Microsoft.Win32.Registry">
+			<HintPath>..\lib\Microsoft.Win32.Registry.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+
+		<Reference Include="System.Private.ServiceModel">
+			<HintPath>..\lib\System.Private.ServiceModel.dll</HintPath>
+			<Private>True</Private>
+		</Reference>
+	</ItemGroup>
+	
+</Project>
