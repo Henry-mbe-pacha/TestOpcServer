@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Simulation>
+  <!--
+    Default simulation profile used when launching from Visual Studio without command-line args.
+    Supported values:
+      ap1..ap8         = real APtool on the selected AP, fake WPT disabled for that AP
+      ap1-nocam..ap8-nocam = same AP path, but no fake camera client
+      Mapping:
+        AP1=T1L1L_WPL4, AP3=T1L1L_WPL3, AP5=T1L1L_WPL2, AP7=T1L1L_WPL1
+        AP2=T2L1R_WPL1, AP4=T2L1R_WPL2, AP6=T2L1R_WPL3, AP8=T2L1R_WPL4
+      aoi1        = real APtool on AOI1/T1L0M_AOIM1, AOI over APtool camera path
+      aoi1-nocam  = same AOI1 path, but no fake camera client
+      aoi2        = real APtool on AOI2/T2L0M_AOIM1, AOI over APtool camera path
+      aoi2-nocam  = same AOI2 path, but no fake camera client
+      ivp1        = real APtool on IVP1/T1L1M_IVPM1, VERIFY camera path
+      ivp1-nocam  = same IVP1 path, but no fake camera client
+      ivp2        = real APtool on IVP2/T2L1M_IVPM1, VERIFY camera path
+      ivp2-nocam  = same IVP2 path, but no fake camera client
+      empty       = use the explicit WPT/APtool/AOI sections below
+    Command-line = profile and JANITZA_SIM_PROFILE still override this value.
+    Note: does NOT control OPC/RFID simulation mode — use ProfileRun for that.
+  -->
+  <!-- AP1 on laptop: real APtool + simulated PAP camera. Use ap1-nocam with a real camera. -->
+  <Profile>ap1</Profile>
+  <!--
+    ProfileRun: controls OPC SPS and RFID simulation mode. Independent from Profile above.
+    Values:
+      local      = full simulation (OPC UA + all 4 RFID readers) — default when omitted
+      production = OPC UA disabled (real SPS active) + all RFID simulation disabled;
+                   DS2, DS3, DS5 and DS6 use their real controllers.
+                   Also set Network/SimBindIp=laptop IP and Network/PaVisHost=prod PC IP.
+    Override: env var JANITZA_SIM_RUN_PROFILE
+	<ProfileRun>production</ProfileRun>
+	<ProfileRun>local</ProfileRun>
+  -->
+  <ProfileRun>local</ProfileRun>
+  <Network>
+    <!--
+      SimBindIp = IP address used by simulator-hosted servers:
+      OPC UA, RFID TCP, future AOI TCP.
+      Local work: 127.0.0.1
+      Demo with remote PaVis: laptop IP, e.g. 192.168.50.20
+    -->
+    <!-- Production/demo value: 192.168.50.24 -->
+    <SimBindIp>127.0.0.1</SimBindIp>
+    <!--
+      PaVisHost = IP of the machine running PaVis.
+      Local work: 127.0.0.1
+      Demo with remote PaVis: PC IP, e.g. 192.168.50.10
+    -->
+    <!-- Production/demo value: 192.168.50.20 -->
+    <PaVisHost>127.0.0.1</PaVisHost>
+    <!--
+      APtoolHost = IP of the machine running APtool.
+      Only used by APtool camera simulator profiles. *-nocam profiles ignore this value.
+    -->
+    <APtoolHost>127.0.0.1</APtoolHost>
+  </Network>
+  <LateJob>
+    <!--
+      Default simulated Part/DMC returned by the fake WPT/APtool clients.
+      Can still be overridden at launch with JANITZA_SIM_PART.
+      Example: TestSimOnly1
+    -->
+    <Part>TestSim</Part>
+  </LateJob>
+  <WPT>
+    <!--
+      Stations listed here are not started as simulated WPT clients.
+      Use comma, semicolon, or space as separator.
+      Example: T1L1L_WPL1,T2L1R_WPL1
+    -->
+    <!-- Built-in AP1..AP8 profiles automatically disable their own WPT station. -->
+    <DisabledStations>T1L0M_AOIM1,T2L0M_AOIM1</DisabledStations>
+  </WPT>
+  <SPS>
+    <!--
+      SimulateOpc: set false to skip the OPC UA server (use when real SPS is active on prod).
+      ProfileRun=production forces this to false automatically; this flag is for manual override.
+      Default (omitted or true): OPC UA server starts as normal.
+    -->
+    <!-- <SimulateOpc>false</SimulateOpc> -->
+  </SPS>
+  <RFID>
+    <!--
+      DisabledReaders: comma-separated reader names to not simulate.
+      Use when real RFID controllers are online. Names: RFID1, RFID2, RFID3, RFID4.
+      ProfileRun=production disables RFID1/RFID2/RFID3/RFID4 automatically; this flag is for manual override.
+      Example for a custom run: RFID1,RFID2
+    -->
+    <!-- <DisabledReaders>RFID1,RFID2,RFID4</DisabledReaders> -->
+    <!--
+      Values below match the station DB AI column.
+      Janitza converts 65..71 with Hex(): 65=0x41, ..., 71=0x47.
+    -->
+    <Reader Name="RFID1" Antennas="65,66,67,68,69,70" />
+    <Reader Name="RFID2" Antennas="65,66,67,68,69,70,71" />
+    <Reader Name="RFID3" Antennas="65,66,67,68,69,70,71" />
+    <Reader Name="RFID4" Antennas="65,66,67,68,69,70" />
+  </RFID>
+  <APtool>
+    <!--
+      Camera simulator clients connect to the real APtool camera server.
+      Keep the WPT station disabled above for every station listed here,
+      otherwise PaVis would see both the fake WPT client and the real APtool.
+      Set false for real Gopel camera tests. *-nocam profiles also force it off.
+    -->
+    <!-- Local test: true. Remote real Göpel camera: false or use *-nocam profile. -->
+    <SimulateCamera>true</SimulateCamera>
+    <CameraStations>
+      <!-- Used only when Profile is empty. Built-in profiles generate their own matching station. -->
+      <Station Name="T1L0M_AOIM1" Host="{APtoolHost}" Port="5200" Extension="" AliveMs="2000" AoiResult="OK" />
+      <Station Name="T2L0M_AOIM1" Host="{APtoolHost}" Port="5200" Extension="" AliveMs="2000" AoiResult="OK" />
+      <Station Name="T1L1L_WPL4" Host="{APtoolHost}" Port="5200" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1R_WPL1" Host="{APtoolHost}" Port="5200" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T1L1M_IVPM1" Host="{APtoolHost}" Port="5200" Extension="VER" AliveMs="2000" DownholderResult="OK" />
+      <Station Name="T2L1M_IVPM1" Host="{APtoolHost}" Port="5200" Extension="VER" AliveMs="2000" DownholderResult="OK" />
+    </CameraStations>
+  </APtool>
+  <AOI>
+    <!--
+      Henry: AOI simulation mode switch.
+      TCP    = current Janitza direct AOI TCP path (first implementation target)
+      APTOOL = future AOI-over-APtool/WPT path for Göpel-like integration tests
+    -->
+    <Mode>APTOOL</Mode>
+    <Stations>
+      <!-- Local AOI2 test uses T2L0M_AOIM1. -->
+      <Station Name="T1L0M_AOIM1" Result="OK" ResponseDelayMs="1000" />
+      <Station Name="T2L0M_AOIM1" Result="OK" ResponseDelayMs="1000" />
+    </Stations>
+  </AOI>
+  <SMSerial>
+    <!--
+      Optional serial outputs used to simulate SEHO machine replies for SM_Routine.
+      Configure the partner COM ports of the PaVis SM ports here.
+      Signals sent by the simulator:
+        G => 1 (START)
+        K => 2 (OK)
+        N => 3 (NOK)
+    -->
+    <Transport Index="1" Port="COM16" Baud="9600" />
+    <Transport Index="2" Port="COM18" Baud="9600" />
+  </SMSerial>
+</Simulation>
