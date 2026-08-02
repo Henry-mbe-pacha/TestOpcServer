@@ -17,6 +17,9 @@ namespace TestServerJanitza
         public string PartResult { get; init; } = "OK";
         public string DownholderResult { get; init; } = "OK";
         public string AoiResult { get; init; } = "OK";
+        // Henry: Must exceed the provisional 30-second LS result timeout for
+        // the F12 delayed-result recovery scenario.
+        public int BoardDelayedResultMs { get; init; } = 35000;
 
         public string CameraName => string.IsNullOrWhiteSpace(Extension)
             ? StationName
@@ -28,6 +31,73 @@ namespace TestServerJanitza
         public string StationName { get; init; } = "";
         public string Result { get; init; } = "OK";
         public int ResponseDelayMs { get; init; } = 1000;
+        public string[] Results { get; init; } = Array.Empty<string>();
+        public string[] Locks { get; init; } = Array.Empty<string>();
+    }
+
+    sealed class DmcDatasetConfig
+    {
+        public string BaseCode { get; init; } = "";
+        public string[] Serials { get; init; } = Array.Empty<string>();
+        public string[] Locks { get; init; } = Array.Empty<string>();
+        public string[] Results { get; init; } = Array.Empty<string>();
+
+        public bool IsConfigured =>
+            !string.IsNullOrWhiteSpace(BaseCode) &&
+            Serials.Length > 0 &&
+            Serials.All(value => !string.IsNullOrWhiteSpace(value));
+
+        public string SerialArray
+            => string.Join(",", Serials);
+
+        public string BuildLockArray()
+            => BuildArray(Locks, "0");
+
+        public string BuildResultArray(bool isSuccess)
+            => BuildArray(Results, isSuccess ? "1" : "0");
+
+        private string BuildArray(string[] configuredValues, string fallbackValue)
+        {
+            if (Serials.Length <= 0)
+            {
+                return fallbackValue;
+            }
+
+            if (configuredValues.Length == Serials.Length &&
+                configuredValues.All(value => !string.IsNullOrWhiteSpace(value)))
+            {
+                return string.Join(",", configuredValues);
+            }
+
+            return string.Join(",", Enumerable.Repeat(fallbackValue, Serials.Length));
+        }
+    }
+
+    enum StationSimulationType
+    {
+        WP,
+        AOI,
+        IVP
+    }
+
+    enum AptoolSimulationMode
+    {
+        Simulated,
+        Real
+    }
+
+    enum CameraSimulationMode
+    {
+        Simulated,
+        Real
+    }
+
+    sealed class StationModeConfig
+    {
+        public string StationName { get; init; } = "";
+        public StationSimulationType Type { get; init; }
+        public AptoolSimulationMode AptoolMode { get; init; } = AptoolSimulationMode.Simulated;
+        public CameraSimulationMode CameraMode { get; init; } = CameraSimulationMode.Simulated;
     }
 
     static class SimulationConfig
@@ -49,6 +119,24 @@ namespace TestServerJanitza
             Environment.GetEnvironmentVariable("JANITZA_SIM_RUN_PROFILE")?.Trim() is { Length: > 0 } value
                 ? value.ToLowerInvariant()
                 : ReadProfileRunFromBaseXml();
+
+        // Henry: Keep the canonical station name lists above the mode matrix initializers.
+        // Otherwise phase-2 parsing can touch them before the later public fields are assigned.
+        private static readonly string[] WpStationNames =
+        {
+            "T1L1L_WPL1", "T1L1L_WPL2", "T1L1L_WPL3", "T1L1L_WPL4",
+            "T2L1R_WPL1", "T2L1R_WPL2", "T2L1R_WPL3", "T2L1R_WPL4"
+        };
+
+        private static readonly string[] IvpStationNames =
+        {
+            "T1L1M_IVPM1", "T2L1M_IVPM1"
+        };
+
+        private static readonly string[] AoiStationNames =
+        {
+            "T1L0M_AOIM1", "T2L0M_AOIM1"
+        };
 
         public static void ApplyCommandLineArguments(string[] args)
         {
@@ -89,6 +177,14 @@ namespace TestServerJanitza
                 ? value
                 : ReadLateJobPartFromBaseXml();
 
+        public static DmcDatasetConfig DefaultDmcDataset { get; } =
+            LoadDefaultDmcDataset();
+
+        public static IReadOnlyDictionary<string, StationModeConfig> StationModes { get; } =
+            LoadStationModes();
+
+        public static bool HasExplicitStationModes => StationModes.Count > 0;
+
         public static IReadOnlySet<string> DisabledWptStations { get; } =
             LoadDisabledWptStations();
 
@@ -100,35 +196,26 @@ namespace TestServerJanitza
         public static IReadOnlyList<AptoolCameraStationConfig> AptoolCameraStations { get; } =
             LoadAptoolCameraStations();
 
+        public static IReadOnlyList<string> StationModeDisplayLines { get; } =
+            BuildStationModeDisplayLines();
+
+        public static IReadOnlyList<string> ConfigurationWarnings { get; } =
+            BuildConfigurationWarnings();
+
         public static IReadOnlyList<SmSerialPortConfig> SmSerialPorts { get; } =
             LoadSmSerialPorts();
 
-        public static readonly IReadOnlyList<string> WpStations = new[]
-        {
-            "T1L1L_WPL1", "T1L1L_WPL2", "T1L1L_WPL3", "T1L1L_WPL4",
-            "T2L1R_WPL1", "T2L1R_WPL2", "T2L1R_WPL3", "T2L1R_WPL4"
-        };
+        public static readonly IReadOnlyList<string> WpStations = WpStationNames;
 
-        public static readonly IReadOnlyList<string> IvpStations = new[]
-        {
-            "T1L1M_IVPM1", "T2L1M_IVPM1"
-        };
+        public static readonly IReadOnlyList<string> IvpStations = IvpStationNames;
 
         public static IReadOnlyList<string> WptStations { get; } =
-            WpStations.Concat(IvpStations)
-                .Where(name => !DisabledWptStations.Contains(name))
-                .ToArray();
+            LoadWptStations();
 
-        public static readonly IReadOnlyList<string> AoiStations = new[]
-        {
-            "T1L0M_AOIM1", "T2L0M_AOIM1"
-        };
+        public static readonly IReadOnlyList<string> AoiStations = AoiStationNames;
 
-        public static IReadOnlyList<(string Name, string Host, int Port)> AoiTcpEndpoints => new[]
-        {
-            ("T1L0M_AOIM1", SimBindIp, 4900),
-            ("T2L0M_AOIM1", SimBindIp, 4901)
-        };
+        public static IReadOnlyList<(string Name, string Host, int Port)> AoiTcpEndpoints =>
+            LoadAoiTcpEndpoints();
 
         public static AoiSimulationMode AoiMode => ReadAoiMode();
 
@@ -202,6 +289,82 @@ namespace TestServerJanitza
             _ => ""
         };
 
+        public static string ActiveProfileTargetDescription
+        {
+            get
+            {
+                if (HasExplicitStationModes)
+                {
+                    int realAptoolCount = GetConfiguredStations().Count(x => x.AptoolMode == AptoolSimulationMode.Real);
+                    int realCameraCount = GetConfiguredStations().Count(x => x.CameraMode == CameraSimulationMode.Real);
+                    return $"explicit station matrix from Base.xml (APtool real={realAptoolCount}, camera real={realCameraCount})";
+                }
+
+                if (IsWpAptoolProfile)
+                {
+                    string cameraMode = CameraSimulationEnabled ? "camera-sim on" : "camera-sim off";
+                    return $"WP AP{WpAptoolProfileNumber} -> {WpAptoolStationName} ({cameraMode})";
+                }
+
+                if (IsAoiAptoolProfile)
+                {
+                    string cameraMode = CameraSimulationEnabled ? "camera-sim on" : "camera-sim off";
+                    return $"AOI -> {AoiAptoolStationName} ({cameraMode})";
+                }
+
+                if (IsIvpProfile)
+                {
+                    string cameraMode = CameraSimulationEnabled ? "camera-sim on" : "camera-sim off";
+                    return $"IVP -> {IvpAptoolStationName} ({cameraMode})";
+                }
+
+                return "custom/explicit Base.xml station configuration";
+            }
+        }
+
+        public static bool UsesExternalCamera(string stationName)
+        {
+            if (HasExplicitStationModes)
+            {
+                var config = GetStationMode(stationName);
+                return config.AptoolMode == AptoolSimulationMode.Real &&
+                    config.CameraMode == CameraSimulationMode.Real;
+            }
+
+            return stationName.Equals(WpAptoolStationName, StringComparison.OrdinalIgnoreCase) &&
+                UsesExternalWpCamera;
+        }
+
+        public static StationModeConfig GetStationMode(string stationName)
+        {
+            if (StationModes.TryGetValue(stationName, out var configuredMode))
+            {
+                return configuredMode;
+            }
+
+            return BuildLegacyStationMode(stationName);
+        }
+
+        public static string GetStationDisplayLabel(string stationName)
+        {
+            return stationName switch
+            {
+                "T1L1L_WPL4" => "AP1",
+                "T2L1R_WPL1" => "AP2",
+                "T1L1L_WPL3" => "AP3",
+                "T2L1R_WPL2" => "AP4",
+                "T1L1L_WPL2" => "AP5",
+                "T2L1R_WPL3" => "AP6",
+                "T1L1L_WPL1" => "AP7",
+                "T2L1R_WPL4" => "AP8",
+                "T1L0M_AOIM1" => "AOI1",
+                "T2L0M_AOIM1" => "AOI2",
+                "T1L1M_IVPM1" => "IVP1",
+                "T2L1M_IVPM1" => "IVP2",
+                _ => stationName
+            };
+        }
+
         private static XDocument? LoadBaseXml()
         {
             var configPath = BaseXmlPath;
@@ -253,6 +416,41 @@ namespace TestServerJanitza
             }
         }
 
+        private static IReadOnlyDictionary<string, StationModeConfig> LoadStationModes()
+        {
+            try
+            {
+                var configuredModes = BaseXml.Value?.Root?
+                    .Element("StationModes")?
+                    .Elements("Station")
+                    .Select(ParseStationMode)
+                    .Where(x => x is not null)
+                    .Cast<StationModeConfig>()
+                    .ToArray();
+
+                if (configuredModes is not { Length: > 0 })
+                {
+                    return new Dictionary<string, StationModeConfig>(StringComparer.OrdinalIgnoreCase);
+                }
+
+                // Henry: Phase 2 keeps one explicit mode row per AP/AOI/IVP so runtime decisions
+                // come from a single source of truth instead of legacy disabled-station side effects.
+                var merged = BuildDefaultStationModes()
+                    .ToDictionary(x => x.StationName, StringComparer.OrdinalIgnoreCase);
+
+                foreach (var config in configuredModes)
+                {
+                    merged[config.StationName] = config;
+                }
+
+                return merged;
+            }
+            catch
+            {
+                return new Dictionary<string, StationModeConfig>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
         private static IReadOnlySet<string> ParseDisabledStations(string? value)
         {
             if (string.IsNullOrWhiteSpace(value))
@@ -269,9 +467,12 @@ namespace TestServerJanitza
         {
             var disabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var station in ReadDisabledStationsFromBaseXml())
+            if (!HasExplicitStationModes)
             {
-                disabled.Add(station);
+                foreach (var station in ReadDisabledStationsFromBaseXml())
+                {
+                    disabled.Add(station);
+                }
             }
 
             foreach (var station in ParseDisabledStations(Environment.GetEnvironmentVariable("JANITZA_WPT_DISABLED")))
@@ -279,17 +480,27 @@ namespace TestServerJanitza
                 disabled.Add(station);
             }
 
-            if (IsWpAptoolProfile)
+            if (HasExplicitStationModes)
+            {
+                foreach (var station in WpStationNames.Concat(IvpStationNames))
+                {
+                    if (GetStationMode(station).AptoolMode == AptoolSimulationMode.Real)
+                    {
+                        disabled.Add(station);
+                    }
+                }
+            }
+            else if (IsWpAptoolProfile)
             {
                 disabled.Add(WpAptoolStationName);
             }
 
-            if (IsIvpProfile)
+            if (!HasExplicitStationModes && IsIvpProfile)
             {
                 disabled.Add(IvpAptoolStationName);
             }
 
-            if (IsAoiAptoolProfile)
+            if (!HasExplicitStationModes && IsAoiAptoolProfile)
             {
                 disabled.Add("T1L0M_AOIM1");
                 disabled.Add("T2L0M_AOIM1");
@@ -319,6 +530,18 @@ namespace TestServerJanitza
             if (!CameraSimulationEnabled)
             {
                 return Array.Empty<AptoolCameraStationConfig>();
+            }
+
+            if (HasExplicitStationModes)
+            {
+                return LoadConfiguredAptoolCameraStations()
+                    .Where(config =>
+                    {
+                        var stationMode = GetStationMode(config.StationName);
+                        return stationMode.AptoolMode == AptoolSimulationMode.Real &&
+                            stationMode.CameraMode == CameraSimulationMode.Simulated;
+                    })
+                    .ToArray();
             }
 
             if (IsWpAptoolProfile)
@@ -371,27 +594,27 @@ namespace TestServerJanitza
                 };
             }
 
-            try
-            {
-                var stations = BaseXml.Value?.Root?
-                    .Element("APtool")?
-                    .Element("CameraStations")?
-                    .Elements("Station")
-                    .Select(ParseAptoolCameraStation)
-                    .Where(x => x is not null)
-                    .Cast<AptoolCameraStationConfig>()
-                    .ToArray();
-
-                return stations ?? Array.Empty<AptoolCameraStationConfig>();
-            }
-            catch
-            {
-                return Array.Empty<AptoolCameraStationConfig>();
-            }
+            return LoadConfiguredAptoolCameraStations();
         }
 
         private static AoiSimulationMode ReadAoiMode()
         {
+            if (HasExplicitStationModes)
+            {
+                var aoiModes = AoiStationNames
+                    .Select(name => GetStationMode(name).AptoolMode)
+                    .Distinct()
+                    .ToArray();
+
+                return aoiModes.Length switch
+                {
+                    0 => AoiSimulationMode.Tcp,
+                    1 when aoiModes[0] == AptoolSimulationMode.Real => AoiSimulationMode.Aptool,
+                    1 => AoiSimulationMode.Tcp,
+                    _ => AoiSimulationMode.Mixed
+                };
+            }
+
             if (IsWpAptoolProfile)
             {
                 return AoiSimulationMode.Tcp;
@@ -444,7 +667,32 @@ namespace TestServerJanitza
             {
             }
 
-            return AoiStations.Select(name => new AoiStationConfig { StationName = name }).ToArray();
+            return AoiStationNames.Select(name => new AoiStationConfig { StationName = name }).ToArray();
+        }
+
+        private static IReadOnlyList<string> LoadWptStations()
+            => WpStationNames.Concat(IvpStationNames)
+                .Where(name => !DisabledWptStations.Contains(name))
+                .ToArray();
+
+        private static IReadOnlyList<(string Name, string Host, int Port)> LoadAoiTcpEndpoints()
+        {
+            if (HasExplicitStationModes)
+            {
+                return AoiStationNames
+                    .Where(name => GetStationMode(name).AptoolMode == AptoolSimulationMode.Simulated)
+                    .Select(name => (name, SimBindIp, GetAoiTcpPort(name)))
+                    .ToArray();
+            }
+
+            if (AoiMode == AoiSimulationMode.Aptool)
+            {
+                return Array.Empty<(string Name, string Host, int Port)>();
+            }
+
+            return AoiStationNames
+                .Select(name => (name, SimBindIp, GetAoiTcpPort(name)))
+                .ToArray();
         }
 
         private static AoiStationConfig? ParseAoiStation(XElement element)
@@ -455,15 +703,34 @@ namespace TestServerJanitza
                 return null;
             }
 
-            string result = (string?)element.Attribute("Result") ?? "OK";
+            string result = NormalizeCameraResult((string?)element.Attribute("Result"));
             int responseDelayMs = (int?)element.Attribute("ResponseDelayMs") ?? 1000;
+            // Henry: Allow AOI simulation to override per-SN RESULT/LOCK arrays from Base.xml.
+            // This keeps the old station-level OK/NOK fallback while making IVP routing tests deterministic.
+            string[] configuredResults = ParseOptionalArrayAttribute((string?)element.Attribute("Results"));
+            string[] configuredLocks = ParseOptionalArrayAttribute((string?)element.Attribute("Locks"));
 
             return new AoiStationConfig
             {
                 StationName = stationName.Trim(),
-                Result = result.Trim(),
-                ResponseDelayMs = responseDelayMs
+                Result = result,
+                ResponseDelayMs = responseDelayMs,
+                Results = configuredResults,
+                Locks = configuredLocks
             };
+        }
+
+        private static string[] ParseOptionalArrayAttribute(string? rawValue)
+        {
+            if (string.IsNullOrWhiteSpace(rawValue))
+            {
+                return Array.Empty<string>();
+            }
+
+            return rawValue
+                .Split(new[] { ',', ';', '/' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .ToArray();
         }
 
         private static string ReadLateJobPartFromBaseXml()
@@ -484,6 +751,55 @@ namespace TestServerJanitza
             {
                 return "TestSim";
             }
+        }
+
+        private static DmcDatasetConfig LoadDefaultDmcDataset()
+        {
+            try
+            {
+                XElement? element = BaseXml.Value?.Root?
+                    .Element("LateJob")?
+                    .Element("DmcDataset");
+
+                if (element is null)
+                {
+                    return new DmcDatasetConfig();
+                }
+
+                string[] serials = ParseCsvAttribute((string?)element.Attribute("Serials"));
+                string baseCode = ((string?)element.Attribute("BaseCode") ?? "").Trim();
+                if (string.IsNullOrWhiteSpace(baseCode) && serials.Length > 0)
+                {
+                    // Henry: keep the simulator usable with minimal config. If only serials are
+                    // provided, use the first serial as BaseCode so WP/IVP can still chain on it.
+                    baseCode = serials[0];
+                }
+
+                return new DmcDatasetConfig
+                {
+                    BaseCode = baseCode,
+                    Serials = serials,
+                    Locks = ParseCsvAttribute((string?)element.Attribute("Locks")),
+                    Results = ParseCsvAttribute((string?)element.Attribute("Results"))
+                };
+            }
+            catch
+            {
+                return new DmcDatasetConfig();
+            }
+        }
+
+        private static string[] ParseCsvAttribute(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return Array.Empty<string>();
+            }
+
+            return value
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(item => !string.IsNullOrWhiteSpace(item))
+                .ToArray();
         }
 
         private static IReadOnlyList<SmSerialPortConfig> LoadSmSerialPorts()
@@ -528,6 +844,11 @@ namespace TestServerJanitza
             string partResult = NormalizeCameraResult((string?)element.Attribute("PartResult"));
             string downholderResult = NormalizeCameraResult((string?)element.Attribute("DownholderResult"));
             string aoiResult = NormalizeCameraResult((string?)element.Attribute("AoiResult"));
+            int boardDelayedResultMs =
+                int.TryParse((string?)element.Attribute("BoardDelayedResultMs"), out int parsedBoardDelay) &&
+                parsedBoardDelay > 0
+                    ? parsedBoardDelay
+                    : 35000;
 
             return new AptoolCameraStationConfig
             {
@@ -539,7 +860,29 @@ namespace TestServerJanitza
                 DmcResult = dmcResult,
                 PartResult = partResult,
                 DownholderResult = downholderResult,
-                AoiResult = aoiResult
+                AoiResult = aoiResult,
+                BoardDelayedResultMs = boardDelayedResultMs
+            };
+        }
+
+        private static StationModeConfig? ParseStationMode(XElement element)
+        {
+            string stationName = ((string?)element.Attribute("Name") ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(stationName) ||
+                !TryResolveStationType(stationName, out var stationType))
+            {
+                return null;
+            }
+
+            string aptoolValue = ((string?)element.Attribute("Aptool") ?? "SIM").Trim();
+            string cameraValue = ((string?)element.Attribute("Camera") ?? "SIM").Trim();
+
+            return new StationModeConfig
+            {
+                StationName = stationName,
+                Type = stationType,
+                AptoolMode = ParseAptoolMode(aptoolValue),
+                CameraMode = ParseCameraMode(cameraValue)
             };
         }
 
@@ -595,6 +938,226 @@ namespace TestServerJanitza
                 "{APtoolHost}" => AptoolHost,
                 _ => host
             };
+        }
+
+        private static IReadOnlyList<AptoolCameraStationConfig> LoadConfiguredAptoolCameraStations()
+        {
+            try
+            {
+                var stations = BaseXml.Value?.Root?
+                    .Element("APtool")?
+                    .Element("CameraStations")?
+                    .Elements("Station")
+                    .Select(ParseAptoolCameraStation)
+                    .Where(x => x is not null)
+                    .Cast<AptoolCameraStationConfig>()
+                    .ToArray();
+
+                return stations ?? Array.Empty<AptoolCameraStationConfig>();
+            }
+            catch
+            {
+                return Array.Empty<AptoolCameraStationConfig>();
+            }
+        }
+
+        private static IReadOnlyList<StationModeConfig> BuildDefaultStationModes()
+            => WpStationNames.Select(name => new StationModeConfig
+                {
+                    StationName = name,
+                    Type = StationSimulationType.WP
+                })
+                .Concat(IvpStationNames.Select(name => new StationModeConfig
+                {
+                    StationName = name,
+                    Type = StationSimulationType.IVP
+                }))
+                .Concat(AoiStationNames.Select(name => new StationModeConfig
+                {
+                    StationName = name,
+                    Type = StationSimulationType.AOI
+                }))
+                .ToArray();
+
+        private static IReadOnlyList<StationModeConfig> GetConfiguredStations()
+        {
+            if (HasExplicitStationModes)
+            {
+                return BuildDefaultStationModes()
+                    .Select(defaultConfig => GetStationMode(defaultConfig.StationName))
+                    .ToArray();
+            }
+
+            return BuildDefaultStationModes()
+                .Select(defaultConfig => BuildLegacyStationMode(defaultConfig.StationName))
+                .ToArray();
+        }
+
+        private static IReadOnlyList<string> BuildStationModeDisplayLines()
+        {
+            return GetConfiguredStations()
+                .OrderBy(config => DisplayOrder(config.StationName))
+                .Select(config =>
+                {
+                    string runtime = DescribeRuntime(config);
+                    return $"{GetStationDisplayLabel(config.StationName)} {config.StationName} [{config.Type}] -> APtool={FormatAptoolMode(config.AptoolMode)}, Camera={FormatCameraMode(config.CameraMode)}, runtime={runtime}";
+                })
+                .ToArray();
+        }
+
+        private static IReadOnlyList<string> BuildConfigurationWarnings()
+        {
+            var warnings = new List<string>();
+            if (!HasExplicitStationModes)
+            {
+                return warnings;
+            }
+
+            var cameraDefinitions = LoadConfiguredAptoolCameraStations()
+                .Select(config => config.StationName)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var config in GetConfiguredStations())
+            {
+                if (config.AptoolMode == AptoolSimulationMode.Simulated &&
+                    config.CameraMode == CameraSimulationMode.Real)
+                {
+                    // Henry: Make unsupported mixed setups explicit in the console instead of
+                    // silently pretending a real camera exists behind a simulated APtool station.
+                    warnings.Add($"{GetStationDisplayLabel(config.StationName)} {config.StationName}: Camera=REAL is ignored while Aptool=SIM. Current simulator still answers camera requests itself for simulated stations.");
+                }
+
+                if (config.AptoolMode == AptoolSimulationMode.Real &&
+                    config.CameraMode == CameraSimulationMode.Simulated &&
+                    !cameraDefinitions.Contains(config.StationName))
+                {
+                    warnings.Add($"{GetStationDisplayLabel(config.StationName)} {config.StationName}: Aptool=REAL + Camera=SIM needs an <APtool><CameraStations><Station ... /></...> entry with host/port.");
+                }
+            }
+
+            return warnings;
+        }
+
+        private static StationModeConfig BuildLegacyStationMode(string stationName)
+        {
+            TryResolveStationType(stationName, out var stationType);
+            var aptoolMode = AptoolSimulationMode.Simulated;
+            var cameraMode = CameraSimulationMode.Simulated;
+
+            if (stationName.Equals(WpAptoolStationName, StringComparison.OrdinalIgnoreCase) && IsWpAptoolProfile)
+            {
+                aptoolMode = AptoolSimulationMode.Real;
+                cameraMode = CameraSimulationEnabled ? CameraSimulationMode.Simulated : CameraSimulationMode.Real;
+            }
+            else if (stationName.Equals(IvpAptoolStationName, StringComparison.OrdinalIgnoreCase) && IsIvpProfile)
+            {
+                aptoolMode = AptoolSimulationMode.Real;
+                cameraMode = CameraSimulationEnabled ? CameraSimulationMode.Simulated : CameraSimulationMode.Real;
+            }
+            else if (stationName.Equals(AoiAptoolStationName, StringComparison.OrdinalIgnoreCase) && IsAoiAptoolProfile)
+            {
+                aptoolMode = AptoolSimulationMode.Real;
+                cameraMode = CameraSimulationEnabled ? CameraSimulationMode.Simulated : CameraSimulationMode.Real;
+            }
+
+            return new StationModeConfig
+            {
+                StationName = stationName,
+                Type = stationType,
+                AptoolMode = aptoolMode,
+                CameraMode = cameraMode
+            };
+        }
+
+        private static bool TryResolveStationType(string stationName, out StationSimulationType stationType)
+        {
+            if (WpStationNames.Contains(stationName, StringComparer.OrdinalIgnoreCase))
+            {
+                stationType = StationSimulationType.WP;
+                return true;
+            }
+
+            if (AoiStationNames.Contains(stationName, StringComparer.OrdinalIgnoreCase))
+            {
+                stationType = StationSimulationType.AOI;
+                return true;
+            }
+
+            if (IvpStationNames.Contains(stationName, StringComparer.OrdinalIgnoreCase))
+            {
+                stationType = StationSimulationType.IVP;
+                return true;
+            }
+
+            stationType = StationSimulationType.WP;
+            return false;
+        }
+
+        private static AptoolSimulationMode ParseAptoolMode(string rawValue)
+            => rawValue.Equals("REAL", StringComparison.OrdinalIgnoreCase)
+                ? AptoolSimulationMode.Real
+                : AptoolSimulationMode.Simulated;
+
+        private static CameraSimulationMode ParseCameraMode(string rawValue)
+            => rawValue.Equals("REAL", StringComparison.OrdinalIgnoreCase)
+                ? CameraSimulationMode.Real
+                : CameraSimulationMode.Simulated;
+
+        private static string FormatAptoolMode(AptoolSimulationMode mode)
+            => mode == AptoolSimulationMode.Real ? "REAL" : "SIM";
+
+        private static string FormatCameraMode(CameraSimulationMode mode)
+            => mode == CameraSimulationMode.Real ? "REAL" : "SIM";
+
+        private static string DescribeRuntime(StationModeConfig config)
+        {
+            if (config.Type == StationSimulationType.AOI)
+            {
+                if (config.AptoolMode == AptoolSimulationMode.Real)
+                {
+                    return config.CameraMode == CameraSimulationMode.Real
+                        ? "real AOI APtool + real camera"
+                        : "real AOI APtool + simulated camera client";
+                }
+
+                return "AOI TCP simulator";
+            }
+
+            if (config.AptoolMode == AptoolSimulationMode.Real)
+            {
+                return config.CameraMode == CameraSimulationMode.Real
+                    ? "real APtool + real camera"
+                    : "real APtool + simulated camera client";
+            }
+
+            return "WPT/APtool simulator";
+        }
+
+        private static int GetAoiTcpPort(string stationName)
+            => stationName.Equals("T2L0M_AOIM1", StringComparison.OrdinalIgnoreCase) ? 4901 : 4900;
+
+        private static int DisplayOrder(string stationName)
+        {
+            string label = GetStationDisplayLabel(stationName);
+            if (label.StartsWith("AP", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(label.AsSpan(2), out int apIndex))
+            {
+                return apIndex;
+            }
+
+            if (label.StartsWith("AOI", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(label.AsSpan(3), out int aoiIndex))
+            {
+                return 100 + aoiIndex;
+            }
+
+            if (label.StartsWith("IVP", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(label.AsSpan(3), out int ivpIndex))
+            {
+                return 200 + ivpIndex;
+            }
+
+            return 1000;
         }
 
         private static int WpAptoolProfileNumber

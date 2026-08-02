@@ -13,7 +13,8 @@ namespace TestServerJanitza
     enum AoiSimulationMode
     {
         Tcp,
-        Aptool
+        Aptool,
+        Mixed
     }
 
     sealed class AoiSimulationHost : IDisposable
@@ -57,22 +58,22 @@ namespace TestServerJanitza
         {
             get
             {
-                if (SimulationConfig.AoiMode == AoiSimulationMode.Aptool)
+                if (sessions.Count == 0)
                 {
-                    return "AOI mode = APTOOL (TCP server idle)";
+                    return $"AOI mode = {SimulationConfig.AoiMode} (TCP server idle)";
                 }
 
                 lock (stateLock)
                 {
                     int online = sessions.Values.Count(x => x.Connected);
-                    return $"AOI mode = TCP ({online}/{sessions.Count} connected)";
+                    return $"AOI mode = {SimulationConfig.AoiMode} ({online}/{sessions.Count} TCP connected)";
                 }
             }
         }
 
         public void Start()
         {
-            if (SimulationConfig.AoiMode == AoiSimulationMode.Aptool)
+            if (sessions.Count == 0)
             {
                 return;
             }
@@ -207,11 +208,16 @@ namespace TestServerJanitza
                             var cfg = stationConfig.TryGetValue(session.StationName, out var stationValue)
                                 ? stationValue
                                 : new AoiStationConfig { StationName = session.StationName };
-                            string results = BuildResultPayload(serials, cfg.Result);
+                            // Henry: AOI test simulation can now override detailed LOCK/RESULT arrays per SN.
+                            // If the configured array length does not match the received serial count, keep the
+                            // legacy fallback so normal tests continue to work.
+                            string lockedPayload = ResolveLockedPayload(session.StationName, serials, locked, cfg);
+                            string results = ResolveResultPayload(session.StationName, serials, cfg);
+                            LogConfiguredResultMismatch(session.StationName, cfg);
 
                             await Task.Delay(cfg.ResponseDelayMs, cancellationToken).ConfigureAwait(false);
 
-                            string response = $"#;PRG={program};BaseCode={baseCode};{serials};{locked};{results};#";
+                            string response = $"#;PRG={program};BaseCode={baseCode};{serials};{lockedPayload};{results};#";
                             await writer.WriteAsync(response + "\r\n").ConfigureAwait(false);
                             UpdateState(session, "response-sent", "-", true, program);
                             WriteTrace(session.StationName, $"SEND {response}");
@@ -256,7 +262,37 @@ namespace TestServerJanitza
             }
         }
 
-        private static string BuildResultPayload(string serials, string result)
+        private static string ResolveLockedPayload(string stationName, string serials, string fallbackLocked, AoiStationConfig config)
+        {
+            if (TryBuildConfiguredPayload(serials, config.Locks, out string configuredPayload, out string mismatchReason))
+            {
+                return configuredPayload;
+            }
+
+            if (!string.IsNullOrWhiteSpace(mismatchReason))
+            {
+                WriteTrace(stationName, $"LOCK CONFIG FALLBACK {mismatchReason}");
+            }
+
+            return fallbackLocked;
+        }
+
+        private static string ResolveResultPayload(string stationName, string serials, AoiStationConfig config)
+        {
+            if (TryBuildConfiguredPayload(serials, config.Results, out string configuredPayload, out string mismatchReason))
+            {
+                return configuredPayload;
+            }
+
+            if (!string.IsNullOrWhiteSpace(mismatchReason))
+            {
+                WriteTrace(stationName, $"RESULT CONFIG FALLBACK {mismatchReason}");
+            }
+
+            return BuildUniformPayload(serials, config.Result);
+        }
+
+        private static string BuildUniformPayload(string serials, string result)
         {
             string resultValue = string.Equals(result, "OK", StringComparison.OrdinalIgnoreCase) ? "1" : "0";
             var groups = serials.Split('/', StringSplitOptions.None);
@@ -269,6 +305,92 @@ namespace TestServerJanitza
             }
 
             return string.Join("/", resultGroups);
+        }
+
+        private static bool TryBuildConfiguredPayload(string serials, IReadOnlyList<string> configuredValues, out string payload, out string mismatchReason)
+        {
+            payload = "";
+            mismatchReason = "";
+
+            if (configuredValues.Count <= 0)
+            {
+                return false;
+            }
+
+            var groupSizes = GetGroupSizes(serials);
+            int serialCount = groupSizes.Sum();
+            if (serialCount <= 0)
+            {
+                return FalseWithReason("request serial count is 0", out mismatchReason);
+            }
+
+            if (configuredValues.Count != serialCount)
+            {
+                return FalseWithReason($"configured={configuredValues.Count} requestSerials={serialCount}", out mismatchReason);
+            }
+
+            payload = BuildGroupedPayload(groupSizes, configuredValues);
+            return true;
+        }
+
+        private static int[] GetGroupSizes(string serials)
+        {
+            return serials
+                .Split('/', StringSplitOptions.None)
+                .Select(group => group
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Length)
+                .ToArray();
+        }
+
+        private static string BuildGroupedPayload(IReadOnlyList<int> groupSizes, IReadOnlyList<string> values)
+        {
+            var resultGroups = new List<string>(groupSizes.Count);
+            int valueIndex = 0;
+
+            foreach (int groupSize in groupSizes)
+            {
+                if (groupSize <= 0)
+                {
+                    resultGroups.Add("");
+                    continue;
+                }
+
+                var groupValues = new List<string>(groupSize);
+                for (int i = 0; i < groupSize; i++)
+                {
+                    groupValues.Add(values[valueIndex]);
+                    valueIndex += 1;
+                }
+
+                resultGroups.Add(string.Join(",", groupValues));
+            }
+
+            return string.Join("/", resultGroups);
+        }
+
+        private static bool FalseWithReason(string reason, out string mismatchReason)
+        {
+            mismatchReason = reason;
+            return false;
+        }
+
+        private static void LogConfiguredResultMismatch(string stationName, AoiStationConfig config)
+        {
+            if (config.Results.Length <= 0)
+            {
+                return;
+            }
+
+            bool effectiveOk = !config.Results.Any(value => string.Equals(value, "0", StringComparison.OrdinalIgnoreCase));
+            bool configuredOk = string.Equals(config.Result, "OK", StringComparison.OrdinalIgnoreCase);
+
+            if (effectiveOk != configuredOk)
+            {
+                WriteTrace(
+                    stationName,
+                    $"RESULT CONFIG WARNING Result={config.Result} Results={string.Join(",", config.Results)} effectiveGlobal={(effectiveOk ? "OK" : "NOK")}");
+            }
         }
 
         private void UpdateState(EndpointSession session, string evt, string error, bool connected, string program)

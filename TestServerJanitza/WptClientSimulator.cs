@@ -273,10 +273,40 @@ namespace TestServerJanitza
         private async Task SendCameraResultAsync(NetworkStream stream, string requestMessage, CancellationToken cancellationToken)
         {
             string program = ExtractProgram(requestMessage);
+            string checkType = ExtractCheckType(requestMessage);
             string part = SimulationConfig.LateJobPart;
-            string response = $"0;1;#;{Name};0;PRG={program};1;BaseCode={part};{part};0;1;#";
+            string baseCode = part;
+            string serialArray = part;
+            string lockArray = "0";
+            string resultArray = "1";
+
+            // Henry: Göpel V3 uses command 1 for DMC as well as the later MLA programs.
+            // Detect the empty DMC request payload while retaining command 5 compatibility.
+            bool isDmcReadRequest = IsDmcReadRequest(requestMessage, program, checkType);
+            bool isDownholderRequest = program.Contains("NIEDERHALTER", StringComparison.OrdinalIgnoreCase)
+                || program.Contains("DOWNHOLDER", StringComparison.OrdinalIgnoreCase);
+            if (isDmcReadRequest && SimulationConfig.DefaultDmcDataset.IsConfigured)
+            {
+                // Henry: mirror the APtool camera simulator so direct WPT tests receive the same
+                // configurable SN dataset from the V3 DMC-read step.
+                var dataset = SimulationConfig.DefaultDmcDataset;
+                baseCode = dataset.BaseCode;
+                serialArray = dataset.SerialArray;
+                lockArray = dataset.BuildLockArray();
+                resultArray = dataset.BuildResultArray(true);
+            }
+            else if (isDownholderRequest)
+            {
+                // Henry: Niederhalter is a single overall result; its response has no serial or lock array.
+                baseCode = ExtractBaseCode(requestMessage);
+                serialArray = string.Empty;
+                lockArray = string.Empty;
+                resultArray = "1";
+            }
+
+            string response = $"0;1;#;{Name};0;PRG={program};{checkType};BaseCode={baseCode};{serialArray};{lockArray};{resultArray};#";
             await SendAsync(stream, WptCommand.GetCam, response, cancellationToken).ConfigureAwait(false);
-            SetEvent($"cam-result {part}");
+            SetEvent($"cam-result {baseCode}");
         }
 
         private async Task SendAsync(NetworkStream stream, WptCommand command, string message, CancellationToken cancellationToken)
@@ -297,6 +327,76 @@ namespace TestServerJanitza
             }
 
             return "DMC lesen";
+        }
+
+        private static string ExtractCheckType(string requestMessage)
+        {
+            bool programSeen = false;
+
+            foreach (var part in requestMessage.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (part.StartsWith("PRG=", StringComparison.OrdinalIgnoreCase))
+                {
+                    programSeen = true;
+                    continue;
+                }
+
+                if (part.StartsWith("SF=", StringComparison.OrdinalIgnoreCase))
+                {
+                    return part.Substring("SF=".Length);
+                }
+
+                if (programSeen && int.TryParse(part, out _))
+                {
+                    return part;
+                }
+            }
+
+            return "1";
+        }
+
+        private static string ExtractBaseCode(string requestMessage)
+        {
+            // Henry: preserve the BaseCode from the LS request when simulating Niederhalter.
+            foreach (var part in requestMessage.Split(';', StringSplitOptions.TrimEntries))
+            {
+                if (part.StartsWith("BaseCode=", StringComparison.OrdinalIgnoreCase))
+                {
+                    return part.Substring("BaseCode=".Length);
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static bool IsDmcReadRequest(string requestMessage, string program, string checkType)
+        {
+            // Henry: keep old V10 test messages valid, but classify V3 DMC by program or 0/0/0/0 payload.
+            if (checkType.Equals("5", StringComparison.OrdinalIgnoreCase)
+                || program.Contains("DMC", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string[] fields = requestMessage.Split(';', StringSplitOptions.TrimEntries);
+            int baseIndex = Array.FindIndex(fields, token =>
+                token.StartsWith("BaseCode=", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("BC=", StringComparison.OrdinalIgnoreCase));
+            if (baseIndex < 0 || baseIndex + 3 >= fields.Length)
+            {
+                return false;
+            }
+
+            static string PayloadValue(string token)
+            {
+                int separator = token.IndexOf('=');
+                return (separator >= 0 ? token.Substring(separator + 1) : token).Trim();
+            }
+
+            return PayloadValue(fields[baseIndex]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(fields[baseIndex + 1]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(fields[baseIndex + 2]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(fields[baseIndex + 3]).Equals("0", StringComparison.OrdinalIgnoreCase);
         }
 
         private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)

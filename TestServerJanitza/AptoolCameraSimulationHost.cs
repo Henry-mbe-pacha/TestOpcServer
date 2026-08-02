@@ -9,6 +9,16 @@ using System.Threading.Tasks;
 
 namespace TestServerJanitza
 {
+    // Henry: Runtime-selectable THT scenarios let us verify LS recovery paths
+    // without editing production logic or rebuilding between each AOI test.
+    enum AoiBoardResultScenario
+    {
+        Normal,
+        DelayedPastTimeout,
+        InvalidThenValid,
+        Suppress
+    }
+
     sealed class AptoolCameraSnapshot
     {
         public string StationName { get; init; } = "";
@@ -19,6 +29,16 @@ namespace TestServerJanitza
         public string LastProgram { get; init; } = "-";
         public string LastError { get; init; } = "-";
         public bool ReadyForStart2 { get; init; }
+        public bool IvpRepairPending { get; init; }
+    }
+
+    // Henry: IVP Command 4 only opens an existing GÖPEL Verify dataset. Keep the
+    // received carrier data until the operator explicitly simulates repair completion.
+    sealed class PendingIvpRepair
+    {
+        public string Response { get; init; } = "";
+        public string Program { get; init; } = "";
+        public string BaseCode { get; init; } = "";
     }
 
     sealed class AptoolCameraClientSimulator : IDisposable
@@ -26,6 +46,9 @@ namespace TestServerJanitza
         private readonly AptoolCameraStationConfig config;
         private readonly CancellationTokenSource lifetimeCts = new();
         private readonly object stateLock = new();
+        // Henry: Manual BOARD_REQUEST and the existing ALIVE/result writers share one
+        // camera socket. Serialize writes so two TCP telegrams can never be interleaved.
+        private readonly SemaphoreSlim sendLock = new(1, 1);
 
         private TcpClient? client;
         private Task? workerTask;
@@ -35,6 +58,11 @@ namespace TestServerJanitza
         private string lastError = "-";
         private bool readyForStart2;
         private bool connected;
+        // Henry: keep ALIVE diagnostics lightweight. Synchronous per-heartbeat file
+        // writes delayed the next heartbeat and produced false APtool CAM timeouts.
+        private int aliveHeartbeatCount;
+        private AoiBoardResultScenario boardResultScenario = AoiBoardResultScenario.Normal;
+        private PendingIvpRepair? pendingIvpRepair;
         private readonly string traceLogPath;
 
         public AptoolCameraClientSimulator(AptoolCameraStationConfig config)
@@ -84,7 +112,8 @@ namespace TestServerJanitza
                     LastEvent = lastEvent,
                     LastProgram = lastProgram,
                     LastError = lastError,
-                    ReadyForStart2 = readyForStart2
+                    ReadyForStart2 = readyForStart2,
+                    IvpRepairPending = pendingIvpRepair is not null
                 };
             }
         }
@@ -97,10 +126,102 @@ namespace TestServerJanitza
             }
         }
 
+        // Henry: Cycle a persistent per-station scenario. The operator selects it
+        // before F11; every following Command-8 request uses that scenario.
+        public AoiBoardResultScenario CycleBoardResultScenario()
+        {
+            lock (stateLock)
+            {
+                boardResultScenario = boardResultScenario switch
+                {
+                    AoiBoardResultScenario.Normal => AoiBoardResultScenario.DelayedPastTimeout,
+                    AoiBoardResultScenario.DelayedPastTimeout => AoiBoardResultScenario.InvalidThenValid,
+                    AoiBoardResultScenario.InvalidThenValid => AoiBoardResultScenario.Suppress,
+                    _ => AoiBoardResultScenario.Normal
+                };
+                lastEvent = $"board-result scenario={boardResultScenario}";
+                return boardResultScenario;
+            }
+        }
+
+        // Henry: Provide a manual, station-specific BOARD_REQUEST for the first THT
+        // transport test. It does not alter the existing automatic AOI response logic.
+        public async Task<(bool Success, string Detail)> SendBoardRequestAsync(string requestId)
+        {
+            TcpClient? activeClient;
+            lock (stateLock)
+            {
+                activeClient = client;
+            }
+
+            if (activeClient is null || !activeClient.Connected)
+            {
+                return (false, "camera connection is not active");
+            }
+
+            string message = $"#;{config.StationName};0;BOARD_REQUEST;{requestId};#";
+            try
+            {
+                await WriteMessageAsync(activeClient.GetStream(), message, lifetimeCts.Token).ConfigureAwait(false);
+                TryWriteTrace($"sent-board-request {message}");
+                SetEvent($"board-request {requestId}");
+                return (true, message);
+            }
+            catch (Exception ex)
+            {
+                TryWriteTrace($"board-request error: {ex.Message}");
+                return (false, ex.Message);
+            }
+        }
+
+        // Henry: Simulate the manual GÖPEL repair confirmation separately from
+        // Command 4. Production sends Command 1 only after the repairer confirms the work.
+        public async Task<(bool Success, string Detail)> CompleteIvpRepairAsync()
+        {
+            TcpClient? activeClient;
+            PendingIvpRepair? pendingRepair;
+            lock (stateLock)
+            {
+                activeClient = client;
+                pendingRepair = pendingIvpRepair;
+            }
+
+            if (pendingRepair is null)
+            {
+                return (false, "no pending IVP Command 4 dataset");
+            }
+
+            if (activeClient is null || !activeClient.Connected)
+            {
+                return (false, "IVP Verify connection is not active");
+            }
+
+            try
+            {
+                await WriteMessageAsync(activeClient.GetStream(), pendingRepair.Response, lifetimeCts.Token).ConfigureAwait(false);
+                lock (stateLock)
+                {
+                    if (ReferenceEquals(pendingIvpRepair, pendingRepair))
+                    {
+                        pendingIvpRepair = null;
+                    }
+                }
+                TryWriteTrace($"sent-ivp-command1 {pendingRepair.Response}");
+                SetEvent($"IVP repair completed program={pendingRepair.Program} base={pendingRepair.BaseCode}");
+                return (true, pendingRepair.Response);
+            }
+            catch (Exception ex)
+            {
+                TryWriteTrace($"IVP Command 1 error: {ex.Message}");
+                return (false, ex.Message);
+            }
+        }
+
         public void Dispose()
         {
             lifetimeCts.Cancel();
             CloseClient();
+            sendLock.Dispose();
             lifetimeCts.Dispose();
         }
 
@@ -166,9 +287,11 @@ namespace TestServerJanitza
         {
             try
             {
-                while (!cancellationToken.IsCancellationRequested)
+                // Henry: PeriodicTimer keeps the configured cadence independent from the
+                // previous iteration's normal bookkeeping and avoids cumulative drift.
+                using var aliveTimer = new PeriodicTimer(TimeSpan.FromMilliseconds(config.AliveIntervalMs));
+                while (await aliveTimer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    await Task.Delay(config.AliveIntervalMs, cancellationToken).ConfigureAwait(false);
                     await SendControlAsync(stream, "ALIVE", cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -224,6 +347,7 @@ namespace TestServerJanitza
             // the simulator remains tolerant while we align all callers on the same contract.
             string userId = "0";
             string program = "DMC lesen";
+            string checkType = "1";
 
             if (parts.Length >= 5 && parts[1].StartsWith("WP=", StringComparison.OrdinalIgnoreCase))
             {
@@ -233,6 +357,7 @@ namespace TestServerJanitza
                 program = parts[3].StartsWith("PRG=", StringComparison.OrdinalIgnoreCase)
                     ? parts[3].Substring("PRG=".Length)
                     : parts[3];
+                checkType = parts.Length > 4 ? parts[4].Trim() : "1";
             }
             else
             {
@@ -241,40 +366,159 @@ namespace TestServerJanitza
                 program = programToken.StartsWith("PRG=", StringComparison.OrdinalIgnoreCase)
                     ? programToken.Substring("PRG=".Length)
                     : programToken;
+                checkType = parts.Length > 4 ? parts[4].Trim() : "1";
             }
+
+            // Henry: Command 8 is the LS response to a BOARD_REQUEST. Its REQUEST_ID
+            // shifts BaseCode and all three arrays by one field; Göpel's result returns
+            // through the normal V3 layout with command 1 and no REQUEST_ID.
+            bool isBoardDataResponse = checkType.Equals("8", StringComparison.OrdinalIgnoreCase);
+            int baseCodeIndex = isBoardDataResponse ? 6 : 5;
+            AoiBoardResultScenario activeBoardScenario;
+            lock (stateLock)
+            {
+                activeBoardScenario = boardResultScenario;
+            }
+            if (isBoardDataResponse)
+            {
+                string requestId = parts.Length > 5 ? parts[5].Trim() : string.Empty;
+                if (string.IsNullOrWhiteSpace(requestId))
+                {
+                    SetEvent("ignored command 8 without REQUEST_ID");
+                    TryWriteTrace($"ignored command 8 without REQUEST_ID: {rawMessage}");
+                    return;
+                }
+
+                TryWriteTrace($"received-board-data request-id={requestId}");
+            }
+
+            // Henry: Göpel V3 uses command 1 for every MLA step, so the simulator must identify
+            // the business step from the program/request payload instead of command 5 or 7.
+            bool isDmcReadRequest = IsDmcReadRequest(program, checkType, parts);
+            bool isDownholderRequest = IsDownholderRequest(program, checkType);
 
             lock (stateLock)
             {
                 lastProgram = program;
-                lastEvent = $"request {program}";
-                if (IsReadyForStart2Program(program))
+                lastEvent = $"request {program} type={checkType}";
+                if (IsReadyForStart2Program(program, isDmcReadRequest))
                 {
                     readyForStart2 = true;
                 }
             }
 
+            bool isSuccess = ResolveProgramResult(program, checkType, isDmcReadRequest, isDownholderRequest);
             string part = SimulationConfig.LateJobPart;
-            bool isSuccess = ResolveProgramResult(program);
-            string baseCode = ExtractBaseCode(parts);
-            string serialArray = BuildResponseSerialArray(parts, part);
-            string lockArray = BuildResponseLockArray(parts, serialArray);
-            string resultArray = BuildResponseResultArray(parts, serialArray, isSuccess);
+            string baseCode;
+            string serialArray;
+            string lockArray;
+            string resultArray;
+
+            if (isDmcReadRequest && SimulationConfig.DefaultDmcDataset.IsConfigured)
+            {
+                // Henry: Janitza wants the serial dataset to be born at the DMC-read program.
+                // In V3 this program also uses command 1, so use the detected business step here.
+                var dataset = SimulationConfig.DefaultDmcDataset;
+                baseCode = dataset.BaseCode;
+                serialArray = dataset.SerialArray;
+                lockArray = dataset.BuildLockArray();
+                resultArray = dataset.BuildResultArray(isSuccess);
+            }
+            else if (isDownholderRequest)
+            {
+                // Henry: Göpel confirmed that Niederhalter returns one overall result.
+                // Keep serial and lock fields empty so simulation matches the production V3 contract.
+                baseCode = ExtractBaseCode(parts, baseCodeIndex);
+                serialArray = string.Empty;
+                lockArray = string.Empty;
+                resultArray = isSuccess ? "1" : "0";
+            }
+            else
+            {
+                baseCode = ExtractBaseCode(parts, baseCodeIndex);
+                serialArray = BuildResponseSerialArray(parts, baseCodeIndex, part);
+                lockArray = BuildResponseLockArray(parts, baseCodeIndex, serialArray);
+                resultArray = BuildResponseResultArray(parts, serialArray, isSuccess);
+            }
+
+            bool isIvpVerifyRequest =
+                config.StationName.Contains("_IVPM", StringComparison.OrdinalIgnoreCase) &&
+                checkType.Equals("4", StringComparison.OrdinalIgnoreCase);
+            if (isIvpVerifyRequest)
+            {
+                // Henry: A repaired IVP result contains one positive result per serial.
+                // Do not answer Command 4 here; F6 represents the worker confirmation.
+                string repairedResults = BuildUniformResultArray(serialArray, "1");
+                string command1Response =
+                    $"#;{cameraName};{userId};PRG={program};1;BaseCode={baseCode};{serialArray};{lockArray};{repairedResults};#";
+                lock (stateLock)
+                {
+                    pendingIvpRepair = new PendingIvpRepair
+                    {
+                        Response = command1Response,
+                        Program = program,
+                        BaseCode = baseCode
+                    };
+                    lastEvent = $"IVP repair pending program={program} base={baseCode}";
+                }
+                TryWriteTrace($"stored-ivp-command4 request={rawMessage} pending-response={command1Response}");
+                return;
+            }
             // Henry: emit the Göpel V3 response format because this is the contract confirmed for
-            // Janitza AP / Bestueckkontrolle. The same string also serves as the process result.
-            string response = $"#;{cameraName};{userId};PRG={program};1;BaseCode={baseCode};{serialArray};{lockArray};{resultArray};#";
-            byte[] bytes = Encoding.UTF8.GetBytes(response);
-            await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            // Janitza. A THT Command-8 request always produces a normal Command-1 result.
+            string responseCheckType = isBoardDataResponse ? "1" : checkType;
+            string response = $"#;{cameraName};{userId};PRG={program};{responseCheckType};BaseCode={baseCode};{serialArray};{lockArray};{resultArray};#";
+
+            if (isBoardDataResponse && activeBoardScenario == AoiBoardResultScenario.Suppress)
+            {
+                // Henry: Deliberately omit the result to test the LS 30-second alarm.
+                TryWriteTrace($"suppressed-board-result request={rawMessage}");
+                SetEvent($"board-result suppressed program={program}");
+                return;
+            }
+
+            if (isBoardDataResponse && activeBoardScenario == AoiBoardResultScenario.DelayedPastTimeout)
+            {
+                // Henry: Send a valid late result so LS must alarm first and then
+                // recover automatically in the same physical carrier cycle.
+                TryWriteTrace($"delaying-board-result ms={config.BoardDelayedResultMs}");
+                SetEvent($"board-result delayed {config.BoardDelayedResultMs}ms");
+                await Task.Delay(config.BoardDelayedResultMs, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (isBoardDataResponse && activeBoardScenario == AoiBoardResultScenario.InvalidThenValid)
+            {
+                // Henry: First send a valid V3 shape with the wrong BaseCode, then
+                // send the correct packet after LS has rejected and cleared its buffer.
+                string invalidResponse =
+                    $"#;{cameraName};{userId};PRG={program};1;BaseCode={baseCode}_INVALID;{serialArray};{lockArray};{resultArray};#";
+                await WriteMessageAsync(stream, invalidResponse, cancellationToken).ConfigureAwait(false);
+                TryWriteTrace($"sent-invalid-board-response {invalidResponse}");
+                SetEvent($"invalid board-result sent program={program}");
+                await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
+            }
+
+            await WriteMessageAsync(stream, response, cancellationToken).ConfigureAwait(false);
             TryWriteTrace($"sent-response {response}");
 
-            SetEvent($"response {program} -> {part} ({(isSuccess ? "OK" : "FAIL")})");
+            SetEvent($"response {program} type={responseCheckType} -> {part} ({(isSuccess ? "OK" : "FAIL")})");
         }
 
-        private static string ExtractBaseCode(string[] parts)
+        private static string BuildUniformResultArray(string serialArray, string value)
         {
-            if (parts.Length > 5 && parts[5].StartsWith("BaseCode=", StringComparison.OrdinalIgnoreCase))
+            // Henry: Keep the final simulated IVP result count aligned with the
+            // serial count received in Command 4 so LS can validate the dataset.
+            int serialCount = serialArray
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Length;
+            return string.Join(",", Enumerable.Repeat(value, Math.Max(serialCount, 1)));
+        }
+
+        private static string ExtractBaseCode(string[] parts, int baseCodeIndex)
+        {
+            if (parts.Length > baseCodeIndex && parts[baseCodeIndex].StartsWith("BaseCode=", StringComparison.OrdinalIgnoreCase))
             {
-                string baseCode = parts[5].Substring("BaseCode=".Length).Trim();
+                string baseCode = parts[baseCodeIndex].Substring("BaseCode=".Length).Trim();
                 if (!string.IsNullOrWhiteSpace(baseCode) && baseCode != "0")
                 {
                     return baseCode;
@@ -284,21 +528,23 @@ namespace TestServerJanitza
             return SimulationConfig.LateJobPart;
         }
 
-        private static string BuildResponseSerialArray(string[] parts, string fallbackPart)
+        private static string BuildResponseSerialArray(string[] parts, int baseCodeIndex, string fallbackPart)
         {
-            if (parts.Length > 6 && !string.IsNullOrWhiteSpace(parts[6]) && parts[6] != "0")
+            int serialIndex = baseCodeIndex + 1;
+            if (parts.Length > serialIndex && !string.IsNullOrWhiteSpace(parts[serialIndex]) && parts[serialIndex] != "0")
             {
-                return parts[6].Trim();
+                return parts[serialIndex].Trim();
             }
 
             return fallbackPart;
         }
 
-        private static string BuildResponseLockArray(string[] parts, string serialArray)
+        private static string BuildResponseLockArray(string[] parts, int baseCodeIndex, string serialArray)
         {
-            if (parts.Length > 7 && HasSameArrayLength(parts[7], serialArray))
+            int lockIndex = baseCodeIndex + 2;
+            if (parts.Length > lockIndex && HasSameArrayLength(parts[lockIndex], serialArray))
             {
-                return parts[7].Trim();
+                return parts[lockIndex].Trim();
             }
 
             return RepeatCsv("0", CountCsvItems(serialArray));
@@ -337,11 +583,42 @@ namespace TestServerJanitza
         private async Task SendControlAsync(NetworkStream stream, string verb, CancellationToken cancellationToken)
         {
             string message = $"#;{config.CameraName};{verb};#";
-            byte[] bytes = Encoding.UTF8.GetBytes(message);
-            await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            TryWriteTrace($"sent-control {message}");
-            SetEvent($"{verb.ToLowerInvariant()}-sent");
+            await WriteMessageAsync(stream, message, cancellationToken).ConfigureAwait(false);
+            if (verb.Equals("ALIVE", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (stateLock)
+                {
+                    lastEvent = "alive-sent";
+                }
+
+                // Henry: one sampled line per minute is sufficient to prove heartbeat
+                // activity without blocking the two-second heartbeat on every disk write.
+                int heartbeatCount = Interlocked.Increment(ref aliveHeartbeatCount);
+                if (heartbeatCount % 30 == 0)
+                {
+                    TryWriteTrace($"alive-heartbeat count={heartbeatCount}");
+                }
+            }
+            else
+            {
+                TryWriteTrace($"sent-control {message}");
+                SetEvent($"{verb.ToLowerInvariant()}-sent");
+            }
+        }
+
+        private async Task WriteMessageAsync(NetworkStream stream, string message, CancellationToken cancellationToken)
+        {
+            await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(message);
+                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
         }
 
         private static bool TryExtractMessage(StringBuilder receiveText, out string message)
@@ -370,9 +647,52 @@ namespace TestServerJanitza
             return true;
         }
 
-        private static bool IsReadyForStart2Program(string program)
+        private static bool IsDmcReadRequest(string program, string checkType, string[] parts)
         {
+            // Henry: retain V10 compatibility for old test binaries, but prefer V3 semantics.
+            if (checkType.Equals("5", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             if (program.Contains("DMC", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            int baseIndex = Array.FindIndex(parts, token =>
+                token.StartsWith("BaseCode=", StringComparison.OrdinalIgnoreCase)
+                || token.StartsWith("BC=", StringComparison.OrdinalIgnoreCase));
+            if (baseIndex < 0 || baseIndex + 3 >= parts.Length)
+            {
+                return false;
+            }
+
+            static string PayloadValue(string token)
+            {
+                int separator = token.IndexOf('=');
+                return (separator >= 0 ? token.Substring(separator + 1) : token).Trim();
+            }
+
+            // The V3 DMC request is the only MLA request sent with an empty 0/0/0/0 dataset.
+            return PayloadValue(parts[baseIndex]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(parts[baseIndex + 1]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(parts[baseIndex + 2]).Equals("0", StringComparison.OrdinalIgnoreCase)
+                && PayloadValue(parts[baseIndex + 3]).Equals("0", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsDownholderRequest(string program, string checkType)
+        {
+            // Henry: command 7 remains accepted for legacy tests; V3 identifies this step by program.
+            return checkType.Equals("7", StringComparison.OrdinalIgnoreCase)
+                || program.Contains("NIEDERHALTER", StringComparison.OrdinalIgnoreCase)
+                || program.Contains("DOWNHOLDER", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsReadyForStart2Program(string program, bool isDmcReadRequest)
+        {
+            // Henry: DMC acquisition must not announce that the later component check is complete.
+            if (isDmcReadRequest)
             {
                 return false;
             }
@@ -385,20 +705,39 @@ namespace TestServerJanitza
                 || !string.IsNullOrWhiteSpace(program);
         }
 
-        private bool ResolveProgramResult(string program)
+        private bool ResolveProgramResult(string program, string checkType, bool isDmcReadRequest, bool isDownholderRequest)
         {
+            // AOI-over-APtool can reuse generic check types, so station identity has
+            // priority over the AP-specific protocol meanings below.
+            if (config.StationName.Contains("_AOI", StringComparison.OrdinalIgnoreCase)
+                || program.Contains("AOI", StringComparison.OrdinalIgnoreCase))
+            {
+                return config.AoiResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Henry: V3 uses command 1 for DMC; use the previously classified business step.
+            if (isDmcReadRequest)
+            {
+                return config.DmcResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Henry: V3 uses command 1 for Niederhalter; keep its independently configurable result.
+            if (isDownholderRequest)
+            {
+                return config.DownholderResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
+            }
+
             if (program.Contains("DMC", StringComparison.OrdinalIgnoreCase))
             {
                 return config.DmcResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
             }
 
-            // Henry: AOI-over-APtool uses the same GetCam transport as PAP. The
-            // business result must come from the AOI station config even when the
-            // test program is named "Picture" and therefore does not contain "AOI".
-            if (config.StationName.Contains("_AOI", StringComparison.OrdinalIgnoreCase)
-                || program.Contains("AOI", StringComparison.OrdinalIgnoreCase))
+            // Henry: after DMC and Niederhalter were classified, V3 command 1 is Bauteilprüfung.
+            // Command 2 remains accepted so older simulator requests still work.
+            if (checkType.Equals("1", StringComparison.OrdinalIgnoreCase)
+                || checkType.Equals("2", StringComparison.OrdinalIgnoreCase))
             {
-                return config.AoiResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
+                return config.PartResult.Equals("OK", StringComparison.OrdinalIgnoreCase);
             }
 
             if (program.Contains("PART", StringComparison.OrdinalIgnoreCase)
@@ -497,6 +836,31 @@ namespace TestServerJanitza
         {
             var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
             client?.ClearStart2Ready();
+        }
+
+        // Henry: Route a manual BOARD_REQUEST only to the selected AOI simulator.
+        public async Task<(bool Success, string Detail)> SendBoardRequestAsync(string stationName, string requestId)
+        {
+            var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+            return client is null
+                ? (false, $"no APtool camera simulator configured for {stationName}")
+                : await client.SendBoardRequestAsync(requestId).ConfigureAwait(false);
+        }
+
+        // Henry: Route the manual IVP repair completion only to the selected station.
+        public async Task<(bool Success, string Detail)> CompleteIvpRepairAsync(string stationName)
+        {
+            var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+            return client is null
+                ? (false, $"no APtool camera simulator configured for {stationName}")
+                : await client.CompleteIvpRepairAsync().ConfigureAwait(false);
+        }
+
+        // Henry: Keep F12 station-specific so AOI1 fault tests cannot change AOI2.
+        public AoiBoardResultScenario CycleBoardResultScenario(string stationName)
+        {
+            var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+            return client?.CycleBoardResultScenario() ?? AoiBoardResultScenario.Normal;
         }
 
         public void Start()

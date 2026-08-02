@@ -10,6 +10,24 @@ namespace TestServerJanitza
             Console.WriteLine($"=== {SimulationConfig.SimulatorTitle} ===");
             Console.WriteLine("VTest 2: OPC UA + minimal WPT login clients active.");
             Console.WriteLine();
+            Console.WriteLine($"Config target: {SimulationConfig.ActiveProfileTargetDescription}");
+            Console.WriteLine("Station runtime config:");
+            foreach (var line in SimulationConfig.StationModeDisplayLines)
+            {
+                Console.WriteLine($"  {line}");
+            }
+
+            if (SimulationConfig.ConfigurationWarnings.Count > 0)
+            {
+                Console.WriteLine();
+                Console.WriteLine("Configuration warnings:");
+                foreach (var warning in SimulationConfig.ConfigurationWarnings)
+                {
+                    Console.WriteLine($"  {warning}");
+                }
+            }
+
+            Console.WriteLine();
         }
 
         public static void PrintStatus(SimulationRuntime runtime, string mode)
@@ -44,7 +62,10 @@ namespace TestServerJanitza
                 {
                     string connected = snapshot.Connected ? "ONLINE " : "OFFLINE";
                     string ready = snapshot.ReadyForStart2 ? "ready" : "wait";
-                    Console.WriteLine($"  {connected} {snapshot.StationName} ({snapshot.CameraName}) | {snapshot.LastEvent} | prog={snapshot.LastProgram} | start2={ready} | error={snapshot.LastError}");
+                    // Henry: Show pending IVP repair state explicitly so the operator knows
+                    // whether F6 can send the simulated GÖPEL Command 1 result.
+                    string ivpRepair = snapshot.IvpRepairPending ? "pending" : "none";
+                    Console.WriteLine($"  {connected} {snapshot.StationName} ({snapshot.CameraName}) | {snapshot.LastEvent} | prog={snapshot.LastProgram} | start2={ready} | ivp-repair={ivpRepair} | error={snapshot.LastError}");
                 }
 
                 Console.WriteLine();

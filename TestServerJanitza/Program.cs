@@ -201,6 +201,22 @@ namespace TestServerJanitza
             set => WriteField(nameof(bAktiv), value);
         }
 
+        // Henry: Expose the confirmed IVP PLC mode bit in the OPC simulation.
+        // Keep it false by default because IVP/AP mode is a later, separate test case.
+        public bool bAPModeEin
+        {
+            get => ReadField(nameof(bAPModeEin), false);
+            set => WriteField(nameof(bAPModeEin), value);
+        }
+
+        // Henry: M_TSB must wait for the real IVP buffer-ready input before publishing
+        // the IVP direction. Expose it explicitly so the simulator can test both states.
+        public bool bBufferReady
+        {
+            get => ReadField(nameof(bBufferReady), false);
+            set => WriteField(nameof(bBufferReady), value);
+        }
+
         [DataMember(Name = "bBürsten")]
         public bool bBuersten
         {
@@ -256,10 +272,12 @@ namespace TestServerJanitza
             set => WriteField(nameof(bAOIaktiv), value);
         }
 
-        public bool AOItestMode
+        // Henry: expose the exact Janitza SPS/OPC member name. AOItestMode is
+        // reserved for the persistent TAG_ID database flag inside the LS.
+        public bool bAOI_TestModeAktiv
         {
-            get => ReadField(nameof(AOItestMode), false);
-            set => WriteField(nameof(AOItestMode), value);
+            get => ReadField(nameof(bAOI_TestModeAktiv), false);
+            set => WriteField(nameof(bAOI_TestModeAktiv), value);
         }
 
         public bool bOK
@@ -644,6 +662,7 @@ namespace TestServerJanitza
         private static readonly char[] StationSelectors =
             "123456789ABCDEFGJKLNOPUVWYZ".ToCharArray();
         private static readonly Dictionary<string, string> ActiveWpCycleTags = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, string> ActiveStandaloneCycleTags = new(StringComparer.Ordinal);
         private static string? LastReleasedWpTag;
         private static string? LastReleasedWpSource;
         private static readonly Dictionary<string, (int ReaderIndex, int AntennaOffset)> StationRfidSlots = new(StringComparer.OrdinalIgnoreCase)
@@ -686,6 +705,9 @@ namespace TestServerJanitza
         private static SolderMachineSerialHost? SmSerial;
         private static bool AutoPathToAoiRunning;
         private static readonly string DiagnosticsLogPath = Path.Combine(AppContext.BaseDirectory, "sim_diagnostics.log");
+        // Henry: OPC callbacks and the redirected SEHO stdout/stderr callbacks run concurrently.
+        // Serialize diagnostics writes so the log can never terminate the simulator with ERROR_SHARING_VIOLATION.
+        private static readonly object DiagnosticsLogLock = new();
         private static readonly string WpTagSeedPath = Path.Combine(AppContext.BaseDirectory, "sim_wp_tag_seed.txt");
 
         static void Main(string[] args)
@@ -696,7 +718,9 @@ namespace TestServerJanitza
             Runtime = runtime;
             SmSerial = new SolderMachineSerialHost(SimulationConfig.SmSerialPorts);
             Console.Title = SimulationConfig.SimulatorTitle;
-            File.WriteAllText(DiagnosticsLogPath, $"=== TestServerJanitza diagnostics {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
+            // Henry: Append a run marker instead of truncating a file that another local
+            // simulator instance may still have open.
+            WriteDiagnostics($"=== TestServerJanitza diagnostics start PID={Environment.ProcessId} {DateTime.Now:yyyy-MM-dd HH:mm:ss} ===");
             LoadPersistentWpTagSeed();
 
             Opc.UaFx.Client.Licenser.LicenseKey =
@@ -784,6 +808,33 @@ namespace TestServerJanitza
                             if (selectedStation is not null)
                             {
                                 var currentStation = janitzaMgr.Stations[selectedStation.Name];
+                                if (key.Key == ConsoleKey.F5 && IsIvpStation(currentStation))
+                                {
+                                    var ivpBufferData = GetMutableStationData(currentStation);
+                                    // Henry: Keep IVP readiness under explicit operator control so a test
+                                    // can first verify TSBM blocking, then release the same waiting carrier.
+                                    var nextBufferReady = !GetFieldValue(ivpBufferData, "bBufferReady", false);
+                                    SetFieldValue(ivpBufferData, "bBufferReady", nextBufferReady);
+                                    ApplyStationChanges(currentStation, server);
+                                    Console.WriteLine(
+                                        $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> IVP bBufferReady={nextBufferReady}");
+                                    continue;
+                                }
+
+                                if (key.Key == ConsoleKey.F6 && IsIvpStation(currentStation))
+                                {
+                                    // Henry: Command 4 only loads the Verify dataset. F6 represents
+                                    // the repairer's confirmation and sends the deferred Command 1 result.
+                                    var result = runtime.AptoolCamera
+                                        .CompleteIvpRepairAsync(currentStation.Name)
+                                        .GetAwaiter()
+                                        .GetResult();
+                                    Console.WriteLine(result.Success
+                                        ? $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> IVP repair completed, GÖPEL Command 1 sent: {result.Detail}"
+                                        : $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> IVP repair completion rejected: {result.Detail}");
+                                    continue;
+                                }
+
                                 if (key.Key == ConsoleKey.F5 && IsSmStation(currentStation))
                                 {
                                     HandleSmSerialSignal(currentStation, 1, "START");
@@ -826,6 +877,33 @@ namespace TestServerJanitza
                                     continue;
                                 }
 
+                                // Henry: Windows Terminal can reserve F11 for full-screen mode, so Enter
+                                // provides the same BOARD_REQUEST action without conflicting with station selectors.
+                                if ((key.Key == ConsoleKey.F11 || key.Key == ConsoleKey.Enter) && IsAoiStation(currentStation))
+                                {
+                                    // Henry: First BOARD_REQUEST integration slice is manual on purpose.
+                                    // It tests GÖPEL simulator -> APtool -> LS without changing AOI_Routine yet.
+                                    var requestId = Guid.NewGuid().ToString("N")[..8];
+                                    var boardResult = runtime.AptoolCamera
+                                        .SendBoardRequestAsync(currentStation.Name, requestId)
+                                        .GetAwaiter()
+                                        .GetResult();
+                                    Console.WriteLine(boardResult.Success
+                                        ? $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD_REQUEST sent REQUEST_ID={requestId}"
+                                        : $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD_REQUEST failed: {boardResult.Detail}");
+                                    continue;
+                                }
+
+                                if (key.Key == ConsoleKey.F12 && IsAoiStation(currentStation))
+                                {
+                                    // Henry: Select the THT result fault scenario before F11
+                                    // without changing LS or restarting the simulator.
+                                    var scenario = runtime.AptoolCamera.CycleBoardResultScenario(currentStation.Name);
+                                    Console.WriteLine(
+                                        $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD result scenario={scenario}");
+                                    continue;
+                                }
+
                                 if (key.Key == ConsoleKey.F1)
                                 {
                                     if (currentStation.Kind != StationKind.WP)
@@ -840,7 +918,7 @@ namespace TestServerJanitza
                                         continue;
                                     }
 
-                                    _ = RunAutoPathToAoiAsync(currentStation, janitzaMgr, server);
+                                    _ = RunAutoPathToAoiAsync(currentStation, janitzaMgr, server, runtime);
                                     continue;
                                 }
 
@@ -859,10 +937,12 @@ namespace TestServerJanitza
                                 if (key.Key == ConsoleKey.F3 && IsAoiStation(currentStation))
                                 {
                                     var aoiTestModeData = GetMutableStationData(currentStation);
-                                    var nextValue = !GetFieldValue(aoiTestModeData, "AOItestMode", false);
-                                    SetFieldValue(aoiTestModeData, "AOItestMode", nextValue);
+                                    // Henry: F3 must toggle the real SPS bit consumed by AOI_Routine,
+                                    // not the similarly named persistent TAG_ID database flag.
+                                    var nextValue = !GetFieldValue(aoiTestModeData, "bAOI_TestModeAktiv", false);
+                                    SetFieldValue(aoiTestModeData, "bAOI_TestModeAktiv", nextValue);
                                     ApplyStationChanges(currentStation, server);
-                                    PrintAoiState(currentStation, $"AOI AOItestMode={nextValue}");
+                                    PrintAoiState(currentStation, $"AOI bAOI_TestModeAktiv={nextValue}");
                                     continue;
                                 }
 
@@ -875,10 +955,12 @@ namespace TestServerJanitza
                                     }
 
                                     var ivpTrigger2Data = GetMutableStationData(currentStation);
-                                    SetFieldValue(ivpTrigger2Data, "bSensor", true);
+                                    // Henry: IVP exit uses the second position, matching WP semantics.
+                                    // bSensor belongs to the incoming/return side and must stay unchanged.
+                                    SetFieldValue(ivpTrigger2Data, "bSensor2", true);
                                     SetFieldValue(ivpTrigger2Data, "bTrigger2", true);
                                     ApplyStationChanges(currentStation, server);
-                                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> IVP return trigger from last WP tag {LastReleasedWpTag} (source {LastReleasedWpSource}) -> bSensor=True, bTrigger2=True");
+                                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> IVP exit request from tag {LastReleasedWpTag} (source {LastReleasedWpSource}) -> bSensor2=True, bTrigger2=True");
                                     _ = AutoResetNodeAsync(currentStation, server, 1500, data => SetFieldValue(data, "bTrigger2", false), "IVP bTrigger2=False");
                                     continue;
                                 }
@@ -1026,11 +1108,14 @@ namespace TestServerJanitza
             PrintAoiState(station, "AOI bTriggerP=True, bSensorP=True");
         }
 
-        private static async Task RunAutoPathToAoiAsync(StationNodes wpStation, JanitzaNodeManager manager, OpcServer server)
+        private static async Task RunAutoPathToAoiAsync(StationNodes wpStation, JanitzaNodeManager manager,
+                                                        OpcServer server, SimulationRuntime runtime)
         {
             if (!TryResolveAutoPathStations(wpStation, manager, out var tsStation, out var smStation, out var aoiStation, out var rejectReason))
             {
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F11 auto path rejected: {rejectReason}");
+                // Henry: The complete WP-to-AOI macro is bound to F1; keep diagnostics aligned
+                // with the actual key so local test failures are not confused with BOARD_REQUEST F11.
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path rejected: {rejectReason}");
                 return;
             }
 
@@ -1088,10 +1173,21 @@ namespace TestServerJanitza
                 HandleStationAction(aoiStation!, 'T', server);
                 await Task.Delay(2500);
 
-                ApplyAoiEinlauf(aoiStation!, server);
-                await Task.Delay(2500);
-
-                ApplyAoiPositionReached(aoiStation!, server);
+                // Henry: Janitza THT no longer receives bEinlaufAOI/bTriggerP/bSensorP
+                // from SPS. F1 must exercise the real BOARD_REQUEST transport instead
+                // of silently testing the obsolete intermediate-position helper.
+                var requestId = Guid.NewGuid().ToString("N")[..8];
+                var boardRequest = await runtime.AptoolCamera
+                    .SendBoardRequestAsync(aoiStation!.Name, requestId)
+                    .ConfigureAwait(false);
+                if (!boardRequest.Success)
+                {
+                    Console.WriteLine(
+                        $"[{DateTime.Now:HH:mm:ss}] {aoiStation.Name} -> F1 auto path aborted: BOARD_REQUEST failed: {boardRequest.Detail}");
+                    return;
+                }
+                Console.WriteLine(
+                    $"[{DateTime.Now:HH:mm:ss}] {aoiStation.Name} -> F1 BOARD_REQUEST sent REQUEST_ID={requestId}");
                 await Task.Delay(7000);
 
                 HandleStationAction(aoiStation!, '0', server);
@@ -1328,7 +1424,37 @@ namespace TestServerJanitza
 
         internal static void WriteDiagnostics(string message)
         {
-            File.AppendAllText(DiagnosticsLogPath, $"[{DateTime.Now:HH:mm:ss.fff}] {message}{Environment.NewLine}");
+            var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}{Environment.NewLine}";
+
+            lock (DiagnosticsLogLock)
+            {
+                for (var attempt = 1; attempt <= 3; attempt++)
+                {
+                    try
+                    {
+                        using var stream = new FileStream(
+                            DiagnosticsLogPath,
+                            FileMode.Append,
+                            FileAccess.Write,
+                            FileShare.ReadWrite | FileShare.Delete);
+                        using var writer = new StreamWriter(stream);
+                        writer.Write(line);
+                        return;
+                    }
+                    catch (IOException) when (attempt < 3)
+                    {
+                        // Henry: Antivirus, an editor or another simulator process may briefly
+                        // hold the file. A diagnostic line may wait, but process logic must continue.
+                        System.Threading.Thread.Sleep(20 * attempt);
+                    }
+                    catch
+                    {
+                        // Henry: Diagnostics are best-effort. Never crash the simulation because
+                        // a log path is temporarily unavailable or read-only.
+                        return;
+                    }
+                }
+            }
         }
 
         internal static void WriteStationDiagnostics(StationNodes station, string context)
@@ -1450,8 +1576,7 @@ namespace TestServerJanitza
             var aptoolCameraSnapshot = GetAptoolCameraSnapshot(station);
             if (aptoolCameraSnapshot is null)
             {
-                if (SimulationConfig.UsesExternalWpCamera &&
-                    station.Name.Equals(SimulationConfig.WpAptoolStationName, StringComparison.OrdinalIgnoreCase))
+                if (SimulationConfig.UsesExternalCamera(station.Name))
                 {
                     reason = "external APtool/Gopel camera path: Start2 timing is manual";
                     return true;
@@ -1514,7 +1639,7 @@ namespace TestServerJanitza
                 $"bEinlaufAOI={GetFieldValue(nodeData, "bEinlaufAOI", false)} " +
                 $"bSensorP={GetFieldValue(nodeData, "bSensorP", false)} " +
                 $"bTriggerP={GetFieldValue(nodeData, "bTriggerP", false)} " +
-                $"AOItestMode={GetFieldValue(nodeData, "AOItestMode", false)} " +
+                $"bAOI_TestModeAktiv={GetFieldValue(nodeData, "bAOI_TestModeAktiv", false)} " +
                 $"bAOIaktiv={GetFieldValue(nodeData, "bAOIaktiv", false)} " +
                 $"bBereit={GetFieldValue(nodeData, "bBereit", false)} " +
                 $"bFreigabe={GetFieldValue(nodeData, "bFreigabe", false)} " +
@@ -1547,6 +1672,27 @@ namespace TestServerJanitza
             // Henry: Trace WP carrier tag creation/removal explicitly so repeated TAG_ID issues
             // can be diagnosed without guessing whether the simulator really generated a new carrier.
             WriteDiagnostics($"WP tag create {station.Name} tag={tag} nextSeed={nextWpTagSeed}");
+            return tag;
+        }
+
+        private static string GetOrCreateStandaloneCycleTag(StationNodes station)
+        {
+            if (ActiveStandaloneCycleTags.TryGetValue(station.Name, out var existingTag))
+            {
+                WriteDiagnostics($"Standalone tag reuse {station.Name} existing={existingTag} nextSeed={nextWpTagSeed}");
+                return existingTag;
+            }
+
+            var lineMarker = station.Name.StartsWith("T1", StringComparison.OrdinalIgnoreCase) ? "L" : "R";
+            var shortSeed = ToBase36TwoChars(nextWpTagSeed);
+            // Henry: AOI test mode must work with a frame that was never created by a WP cycle.
+            // Create a dedicated synthetic carrier tag, inject it into the AOI RFID reader,
+            // and keep it stable until the operator removes the frame again.
+            var tag = $"J{lineMarker}{shortSeed}T0{nextWpTagSeed:D4}";
+            nextWpTagSeed += 1;
+            SavePersistentWpTagSeed();
+            ActiveStandaloneCycleTags[station.Name] = tag;
+            WriteDiagnostics($"Standalone tag create {station.Name} tag={tag} nextSeed={nextWpTagSeed}");
             return tag;
         }
 
@@ -1645,6 +1791,29 @@ namespace TestServerJanitza
 
             Runtime.Rfid.SetCurrentTag(slot.ReaderIndex, slot.AntennaOffset, LastReleasedWpTag);
             WriteDiagnostics($"RFID inject arrival {station.Name} -> slot {slot.ReaderIndex}:{slot.AntennaOffset} tag={LastReleasedWpTag}");
+            return true;
+        }
+
+        private static bool TryApplyStandaloneCycleTagToStationReader(StationNodes station, out string tag, out string reason)
+        {
+            reason = "";
+            tag = "";
+
+            if (Runtime is null)
+            {
+                reason = "runtime not initialized";
+                return false;
+            }
+
+            if (!StationRfidSlots.TryGetValue(station.Name, out var slot))
+            {
+                reason = "no RFID slot mapping for this station";
+                return false;
+            }
+
+            tag = GetOrCreateStandaloneCycleTag(station);
+            Runtime.Rfid.SetCurrentTag(slot.ReaderIndex, slot.AntennaOffset, tag);
+            WriteDiagnostics($"RFID inject standalone {station.Name} -> slot {slot.ReaderIndex}:{slot.AntennaOffset} tag={tag}");
             return true;
         }
 
@@ -1752,13 +1921,21 @@ namespace TestServerJanitza
 
                     var triggerData = GetMutableStationData(station);
                     SetFieldValue(triggerData, "sLRID", $"JANITZA_SIM_{station.Name}");
-                    if (IsAoiStation(station) && GetFieldValue(triggerData, "AOItestMode", false))
+                    var shouldAutoResetAoiTestMode = false;
+                    if (IsAoiStation(station) && GetFieldValue(triggerData, "bAOI_TestModeAktiv", false))
                     {
-                        // In AOI test mode there is intentionally no released WP tag.
-                        // Still simulate a real carrier in front of AOI so Janitza's
-                        // AOI routine can pass its bTrigger && bSensor start condition.
+                        // Henry: In AOI test mode there is intentionally no released WP tag.
+                        // Inject a synthetic RFID tag anyway, because Janitza must still read
+                        // a physical-looking carrier ID and create the temporary DB row from it.
+                        if (!TryApplyStandaloneCycleTagToStationReader(station, out var standaloneTag, out simpleArrivalReason))
+                        {
+                            PrintAoiState(station, $"AOI test arrival rejected: {simpleArrivalReason}");
+                            break;
+                        }
                         SetFieldValue(triggerData, "bSensor", true);
                         SetFieldValue(triggerData, "bAOIaktiv", true);
+                        SetFieldValue(triggerData, "sLRID", standaloneTag);
+                        shouldAutoResetAoiTestMode = true;
                     }
                     SetFieldValue(triggerData, "bTrigger", true);
                     ApplyStationChanges(station, server);
@@ -1773,6 +1950,14 @@ namespace TestServerJanitza
                         Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> bTrigger=True, sLRID={GetFieldValue(triggerData, "sLRID", "")}{reasonText}");
                     }
                     _ = AutoResetNodeAsync(station, server, fallbackTriggerHoldMs, data => SetFieldValue(data, "bTrigger", false), "T auto-reset -> bTrigger=False");
+                    if (shouldAutoResetAoiTestMode)
+                    {
+                        // Henry: AOI test mode is only the SPS-side admission bit for the incoming
+                        // standalone test frame. Janitza persists the carrier-specific test state
+                        // in TAG_ID.AOItestMode afterwards, so the SPS bit must fall back to False
+                        // before the next production frame can arrive normally.
+                        _ = AutoResetNodeAsync(station, server, fallbackTriggerHoldMs + 250, data => SetFieldValue(data, "bAOI_TestModeAktiv", false), "AOI bAOI_TestModeAktiv auto-reset -> False");
+                    }
                     break;
 
                 case 'S':
@@ -1825,11 +2010,40 @@ namespace TestServerJanitza
                     }
                     else if (station.Kind == StationKind.Simple)
                     {
+                        var nodeData = GetStationNodeData(station);
                         SetFieldValue(resetData, "bTrigger", false);
+                        if (IsIvpStation(station))
+                        {
+                            // Henry: Key 0 confirms physical removal in AOI test mode and also
+                            // completes a normal IVP exit by clearing all second-position signals.
+                            SetFieldValue(resetData, "bSensor2", false);
+                            SetFieldValue(resetData, "bTrigger2", false);
+                            SetFieldValue(resetData, "bFreigabe2", false);
+                            SetFieldValue(resetData, "iRichtung", (ushort)0);
+                            SetFieldValue(resetData, "iRichtung2", (ushort)0);
+                            SetFieldValue(resetData, "iRichtungOK", (ushort)0);
+                        }
                         if (IsAoiStation(station))
                         {
+                            var hasStandaloneTag = ActiveStandaloneCycleTags.TryGetValue(station.Name, out var standaloneTag) && !string.IsNullOrWhiteSpace(standaloneTag);
+                            // Henry: By the time the operator removes the AOI test frame, the SPS-side
+                            // bAOI_TestModeAktiv bit has already been auto-reset to False. The downstream
+                            // TSBM1/IVP transfer must therefore depend on the persisted standalone
+                            // carrier tag, not on the live OPC admission bit anymore.
+                            var keepForTs = hasStandaloneTag;
+                            if (keepForTs)
+                            {
+                                // Henry: Standalone AOI test carriers do not originate from a WP.
+                                // Cache their RFID tag on removal so TSBM1/IVP can continue with
+                                // the exact same temporary carrier later in the test flow.
+                                LastReleasedWpTag = standaloneTag;
+                                LastReleasedWpSource = station.Name;
+                            }
                             // Henry: AOI local reset via key 0 must clear the same AOI OPC bits as the
                             // full station reset so Janitza returns visually to the idle/waiting state.
+                            // Keep bBereit untouched, but clear bFreigabe/bFehler as well; otherwise
+                            // the operator sees a half-finished AOI state after physically removing the frame.
+                            // Do not clear bAOI_TestModeAktiv here: F3 controls that mode separately.
                             SetFieldValue(resetData, "bTriggerP", false);
                             SetFieldValue(resetData, "bSensorP", false);
                             SetFieldValue(resetData, "bEinlaufAOI", false);
@@ -1837,7 +2051,9 @@ namespace TestServerJanitza
                             SetFieldValue(resetData, "bAOI_NIO", false);
                             SetFieldValue(resetData, "bAOI_ERROR", false);
                             SetFieldValue(resetData, "bAOIaktiv", false);
-                            SetFieldValue(resetData, "AOItestMode", false);
+                            SetFieldValue(resetData, "bFreigabe", false);
+                            SetFieldValue(resetData, "bFehler", false);
+                            ActiveStandaloneCycleTags.Remove(station.Name);
                         }
                         ClearStationRfidReader(station);
                     }
@@ -1851,7 +2067,10 @@ namespace TestServerJanitza
                     }
                     else
                     {
-                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> bSensor=False");
+                        var resetDescription = IsIvpStation(station)
+                            ? "bSensor=False, bSensor2=False"
+                            : "bSensor=False";
+                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> {resetDescription}");
                     }
                     break;
 
@@ -2008,10 +2227,11 @@ namespace TestServerJanitza
                 SetFieldValue(liveData, "bAOI_NIO", false);
                 SetFieldValue(liveData, "bAOI_ERROR", false);
                 SetFieldValue(liveData, "bAOIaktiv", false);
-                SetFieldValue(liveData, "AOItestMode", false);
+                SetFieldValue(liveData, "bAOI_TestModeAktiv", false);
             }
             ApplyStationChanges(station, server);
             ActiveWpCycleTags.Remove(station.Name);
+            ActiveStandaloneCycleTags.Remove(station.Name);
             Runtime?.Wpt.ClearStart2Ready(station.Name);
             Runtime?.AptoolCamera.ClearStart2Ready(station.Name);
             if (station.Kind == StationKind.TS)
@@ -2037,10 +2257,32 @@ namespace TestServerJanitza
             Console.WriteLine($"WPT clients auto-connect to: {SimulationConfig.WptServerHost}:{SimulationConfig.WptServerPort}");
             Console.WriteLine($"Simulation Base.xml: {SimulationConfig.BaseXmlPath}");
             Console.WriteLine($"Simulation profile: {SimulationConfig.Profile} (source: {SimulationConfig.ProfileSource}; override: --profile ap1..ap8|ap1-nocam..ap8-nocam|aoi1|aoi1-nocam|aoi2|aoi2-nocam|ivp1|ivp1-nocam|ivp2|ivp2-nocam or JANITZA_SIM_PROFILE)");
+            Console.WriteLine($"Active profile target: {SimulationConfig.ActiveProfileTargetDescription}");
             Console.WriteLine($"WPT disabled stations: {FormatDisabledWptStations()} (Base.xml + JANITZA_WPT_DISABLED)");
             Console.WriteLine($"WPT GetCam simulated Part/DMC: {SimulationConfig.LateJobPart} (override: JANITZA_SIM_PART)");
             Console.WriteLine($"APtool camera simulators: {FormatAptoolCameraStations()}");
             Console.WriteLine($"AOI mode: {SimulationConfig.AoiMode}");
+            if (SimulationConfig.StationModeDisplayLines.Count > 0)
+            {
+                Console.WriteLine("Station runtime config:");
+                foreach (var line in SimulationConfig.StationModeDisplayLines)
+                {
+                    Console.WriteLine($"  {line}");
+                }
+
+                Console.WriteLine();
+            }
+
+            if (SimulationConfig.ConfigurationWarnings.Count > 0)
+            {
+                Console.WriteLine("Configuration warnings:");
+                foreach (var warning in SimulationConfig.ConfigurationWarnings)
+                {
+                    Console.WriteLine($"  {warning}");
+                }
+
+                Console.WriteLine();
+            }
             Console.WriteLine();
             Console.WriteLine("Station selection:");
 
@@ -2055,9 +2297,13 @@ namespace TestServerJanitza
             Console.WriteLine("  [F8] AOI only: set bEinlaufAOI=True");
             Console.WriteLine("  [F9] AOI only: set bTriggerP=True + bSensorP=True");
             Console.WriteLine("  [F10] AOI only: set bTriggerP=False");
+            Console.WriteLine("  [ENTER/F11] AOI only: send one manual GÖPEL BOARD_REQUEST through APtool to LS");
+            Console.WriteLine("  [F12] AOI only: cycle BOARD result NORMAL -> DELAYED -> INVALID_THEN_VALID -> SUPPRESS");
             Console.WriteLine("  [F2] AOI only: set bSensorP=False");
-            Console.WriteLine("  [F3] AOI only: toggle AOItestMode");
-            Console.WriteLine("  [F4] IVP only: set bSensor=True + bTrigger2=True for return/release branch");
+            Console.WriteLine("  [F3] AOI only: toggle bAOI_TestModeAktiv");
+            Console.WriteLine("  [F4] IVP only: request exit with bSensor2=True + bTrigger2=True");
+            Console.WriteLine("  [F5] IVP only: toggle bBufferReady (M_TSB waits while False)");
+            Console.WriteLine("  [F6] IVP only: finish manual repair and send deferred GÖPEL Command 1");
             Console.WriteLine("  [F2/F3/F4/F6] WP/TS only: force iRichtungOK=1/2/3/4 for direction tests");
             Console.WriteLine("  [F1] WP only: auto-run WP -> TS -> SM OK -> AOI OK, then stop before Rücklauf/TSB");
             Console.WriteLine("  [F5] SM only: send START (serial 1)");
@@ -2065,7 +2311,7 @@ namespace TestServerJanitza
             Console.WriteLine("  [F7] SM only: send NOK (serial 3)");
             Console.WriteLine("  [G/K/N] SM serial actions also exist, but can collide with station selectors");
             Console.WriteLine("  [S] bSensor=True");
-            Console.WriteLine("  [0] bSensor=False (WP also forces bSensor2=False)");
+            Console.WriteLine("  [0] bSensor=False (WP/IVP also force bSensor2=False)");
             Console.WriteLine("  [X] WP only -> Start1: bTrigger2=True + bSensor2=True; PaVis must reset bTrigger2");
             Console.WriteLine("  [Z] WP only -> Start2: bTrigger3=True + bSensor2=True; PaVis must reset bTrigger3");
             Console.WriteLine("  [I] iRichtungOK = current live OPC iRichtung only (recommended realistic ACK)");

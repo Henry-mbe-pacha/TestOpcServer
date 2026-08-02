@@ -6,8 +6,8 @@
       ap1..ap8         = real APtool on the selected AP, fake WPT disabled for that AP
       ap1-nocam..ap8-nocam = same AP path, but no fake camera client
       Mapping:
-        AP1=T1L1L_WPL4, AP3=T1L1L_WPL3, AP5=T1L1L_WPL2, AP7=T1L1L_WPL1
-        AP2=T2L1R_WPL1, AP4=T2L1R_WPL2, AP6=T2L1R_WPL3, AP8=T2L1R_WPL4
+        Line 1: AP1=T1L1L_WPL4, AP3=T1L1L_WPL3, AP5=T1L1L_WPL2, AP7=T1L1L_WPL1
+        Line 2: AP2=T2L1R_WPL1, AP4=T2L1R_WPL2, AP6=T2L1R_WPL3, AP8=T2L1R_WPL4
       aoi1        = real APtool on AOI1/T1L0M_AOIM1, AOI over APtool camera path
       aoi1-nocam  = same AOI1 path, but no fake camera client
       aoi2        = real APtool on AOI2/T2L0M_AOIM1, AOI over APtool camera path
@@ -20,8 +20,9 @@
     Command-line = profile and JANITZA_SIM_PROFILE still override this value.
     Note: does NOT control OPC/RFID simulation mode — use ProfileRun for that.
   -->
-  <!-- AP1 on laptop: real APtool + simulated PAP camera. Use ap1-nocam with a real camera. -->
-  <Profile>ap1</Profile>
+  <!-- Henry: Phase 1 multi-AP/APtool simulation setup on one laptop. -->
+  <!-- Henry: Leave Profile empty so the explicit APtool CameraStations list below drives all AP/AOI camera simulators in parallel. -->
+  <Profile></Profile>
   <!--
     ProfileRun: controls OPC SPS and RFID simulation mode. Independent from Profile above.
     Values:
@@ -41,15 +42,17 @@
       Local work: 127.0.0.1
       Demo with remote PaVis: laptop IP, e.g. 192.168.50.20
     -->
-    <!-- Production/demo value: 192.168.50.24 -->
-    <SimBindIp>127.0.0.1</SimBindIp>
+    <!-- Henry: customer-site laptop IP for simulator-hosted services. 
+    <SimBindIp>192.168.50.24</SimBindIp> -->
+	<SimBindIp>127.0.0.1</SimBindIp>
     <!--
       PaVisHost = IP of the machine running PaVis.
       Local work: 127.0.0.1
       Demo with remote PaVis: PC IP, e.g. 192.168.50.10
     -->
-    <!-- Production/demo value: 192.168.50.20 -->
-    <PaVisHost>127.0.0.1</PaVisHost>
+    <!-- Henry: real Leitsystem PC at the customer site. 
+    <PaVisHost>192.168.50.20</PaVisHost> -->
+	<PaVisHost>127.0.0.1</PaVisHost>
     <!--
       APtoolHost = IP of the machine running APtool.
       Only used by APtool camera simulator profiles. *-nocam profiles ignore this value.
@@ -63,15 +66,57 @@
       Example: TestSimOnly1
     -->
     <Part>TestSim</Part>
+    <!--
+      Henry: Janitza WP serial-number birth in the Göpel V3 DMC-read program (command 1).
+      This dataset is returned by the simulator during the article/DMC read step so
+      PaVis can populate SNbase/SNno/SNlock/SNres from one coherent source.
+    -->
+    <!-- Henry: TestSim#1 defines six PCB positions. Return six coherent DMC,
+         lock and result entries so LS accepts the Göpel dataset instead of
+         rejecting four entries and falling back to locally generated serials. -->
+    <DmcDataset BaseCode="TestSim"
+                Serials="656565465400001,656565465400002,656565465400003,656565465400004,656565465400005,656565465400006"
+                Locks="0,0,0,0,0,0"
+                Results="1,1,1,1,1,1" />
   </LateJob>
+  <StationModes>
+    <!-- Henry: Phase 2 station matrix. -->
+    <!-- Henry: Keep APtool mode and camera mode explicit per station so we can mix real opened APtools with simulated stations on one laptop. -->
+	<!-- henry: SIM or REAL -->
+	<!-- AP1 -->
+    <Station Name="T1L1L_WPL4" Aptool="REAL" Camera="SIM" />
+	<!-- AP2 -->
+    <Station Name="T2L1R_WPL1" Aptool="REAL" Camera="SIM" />
+	<!-- AP3 -->
+    <Station Name="T1L1L_WPL3" Aptool="REAL" Camera="SIM" />
+	<!-- AP4 -->
+    <Station Name="T2L1R_WPL2" Aptool="REAL" Camera="SIM" />
+	<!-- AP5 -->
+    <Station Name="T1L1L_WPL2" Aptool="REAL" Camera="SIM" />
+	<!-- AP6 -->
+    <Station Name="T2L1R_WPL3" Aptool="REAL" Camera="SIM" />
+	<!-- AP7 -->
+    <Station Name="T1L1L_WPL1" Aptool="REAL" Camera="SIM" />
+	<!-- AP8 -->
+    <Station Name="T2L1R_WPL4" Aptool="REAL" Camera="SIM" />
+	<!-- AOI1 -->
+    <Station Name="T1L0M_AOIM1" Aptool="REAL" Camera="SIM" />
+	<!-- AOI2 -->
+    <Station Name="T2L0M_AOIM1" Aptool="REAL" Camera="SIM" />
+	<!-- IVP1 -->
+    <Station Name="T1L1M_IVPM1" Aptool="REAL" Camera="SIM" />
+	<!-- IVP2 -->
+    <Station Name="T2L1M_IVPM1" Aptool="REAL" Camera="SIM" />
+  </StationModes>
   <WPT>
     <!--
       Stations listed here are not started as simulated WPT clients.
       Use comma, semicolon, or space as separator.
       Example: T1L1L_WPL1,T2L1R_WPL1
     -->
-    <!-- Built-in AP1..AP8 profiles automatically disable their own WPT station. -->
-    <DisabledStations>T1L0M_AOIM1,T2L0M_AOIM1</DisabledStations>
+    <!-- Henry: Legacy fallback only. -->
+    <!-- Henry: Phase 2 uses the StationModes matrix above to decide which AP/IVP clients are real or simulated. -->
+    <DisabledStations></DisabledStations>
   </WPT>
   <SPS>
     <!--
@@ -108,13 +153,25 @@
     <!-- Local test: true. Remote real Göpel camera: false or use *-nocam profile. -->
     <SimulateCamera>true</SimulateCamera>
     <CameraStations>
-      <!-- Used only when Profile is empty. Built-in profiles generate their own matching station. -->
-      <Station Name="T1L0M_AOIM1" Host="{APtoolHost}" Port="5200" Extension="" AliveMs="2000" AoiResult="OK" />
-      <Station Name="T2L0M_AOIM1" Host="{APtoolHost}" Port="5200" Extension="" AliveMs="2000" AoiResult="OK" />
-      <Station Name="T1L1L_WPL4" Host="{APtoolHost}" Port="5200" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
-      <Station Name="T2L1R_WPL1" Host="{APtoolHost}" Port="5200" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
-      <Station Name="T1L1M_IVPM1" Host="{APtoolHost}" Port="5200" Extension="VER" AliveMs="2000" DownholderResult="OK" />
-      <Station Name="T2L1M_IVPM1" Host="{APtoolHost}" Port="5200" Extension="VER" AliveMs="2000" DownholderResult="OK" />
+      <!-- Henry: Phase 1 multi-instance camera simulation. Each APtool copy needs its own unique local camera TCP port. -->
+      <!-- Henry: Phase 2 extends the APtool camera matrix to IVP as well. This keeps the runtime -->
+      <!-- Henry: config aligned with StationModes where IVP1/IVP2 are Aptool=REAL and Camera=SIM. -->
+      <Station Name="T1L1L_WPL4" Host="{APtoolHost}" Port="5201" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1R_WPL1" Host="{APtoolHost}" Port="5202" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T1L1L_WPL3" Host="{APtoolHost}" Port="5203" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1R_WPL2" Host="{APtoolHost}" Port="5204" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T1L1L_WPL2" Host="{APtoolHost}" Port="5205" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1R_WPL3" Host="{APtoolHost}" Port="5206" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T1L1L_WPL1" Host="{APtoolHost}" Port="5207" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1R_WPL4" Host="{APtoolHost}" Port="5208" Extension="PAP" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <!-- Henry: 35 s exceeds the provisional LS AOI_ResultTimeout=30 s and is
+           used only when F12 selects the delayed BOARD_REQUEST result scenario. -->
+      <Station Name="T1L0M_AOIM1" Host="{APtoolHost}" Port="5211" Extension="" AliveMs="2000" AoiResult="OK" BoardDelayedResultMs="35000" />
+      <Station Name="T2L0M_AOIM1" Host="{APtoolHost}" Port="5212" Extension="" AliveMs="2000" AoiResult="OK" BoardDelayedResultMs="35000" />
+      <!-- Henry: IVP verify simulation uses the dedicated APtool verify channel, not PAP. -->
+      <!-- Henry: The Extension must be VER so Janitza classifies CAMonline into VERIFY. -->
+      <Station Name="T1L1M_IVPM1" Host="{APtoolHost}" Port="5213" Extension="VER" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
+      <Station Name="T2L1M_IVPM1" Host="{APtoolHost}" Port="5214" Extension="VER" AliveMs="2000" DmcResult="OK" PartResult="OK" DownholderResult="OK" />
     </CameraStations>
   </APtool>
   <AOI>
@@ -123,11 +180,17 @@
       TCP    = current Janitza direct AOI TCP path (first implementation target)
       APTOOL = future AOI-over-APtool/WPT path for Göpel-like integration tests
     -->
-    <Mode>APTOOL</Mode>
+    <!-- Henry: Legacy fallback only. -->
+    <!-- Henry: Phase 2 chooses AOI real/sim per station from StationModes above, so this value is only used by old Base.xml files without StationModes. -->
+    <Mode>TCP</Mode>
     <Stations>
-      <!-- Local AOI2 test uses T2L0M_AOIM1. -->
-      <Station Name="T1L0M_AOIM1" Result="OK" ResponseDelayMs="1000" />
-      <Station Name="T2L0M_AOIM1" Result="OK" ResponseDelayMs="1000" />
+      <!-- Henry: AOI test path must go through APtool camera simulation in this multi-instance setup. -->
+      <!-- Henry: Optional Results/Locks arrays are flat per-SN values and must match the SN count -->
+      <!-- Henry: received from the AOI request. Leave them empty to keep the legacy global OK/NOK mode. -->
+      <!-- Henry: Default AOI detail test uses four boards all OK so we can first verify -->
+      <!-- Henry: that AOIdata/AOIres are populated in tag_db without introducing IVP routing yet. -->
+      <Station Name="T1L0M_AOIM1" Result="OK" ResponseDelayMs="1000" Results="1,1,1,1" Locks="0,0,0,0" />
+      <Station Name="T2L0M_AOIM1" Result="OK" ResponseDelayMs="1000" Results="1,1,1,1" Locks="0,0,0,0" />
     </Stations>
   </AOI>
   <SMSerial>
