@@ -659,6 +659,28 @@ namespace TestServerJanitza
 
     class Program
     {
+        // Henry: Keep the automatic test scenario explicit so the same route engine can later
+        // exercise AOI-NOK, IVP and AOI test-mode without duplicating the nominal SPS sequence.
+        private enum AutoCycleScenario
+        {
+            NominalAoiOk,
+            AoiNokIvpOk,
+            AoiNokIvpNok,
+            AoiTestMode,
+            AoiNokIvpApModeBypass
+        }
+
+        private sealed class AutoCycleRoute
+        {
+            public StationNodes Wp { get; init; } = null!;
+            public StationNodes Tsf { get; init; } = null!;
+            public StationNodes Sm { get; init; } = null!;
+            public StationNodes Aoi { get; init; } = null!;
+            public StationNodes MiddleTsb { get; init; } = null!;
+            public StationNodes Ivp { get; init; } = null!;
+            public StationNodes ReturnTsb { get; init; } = null!;
+        }
+
         private static readonly char[] StationSelectors =
             "123456789ABCDEFGJKLNOPUVWYZ".ToCharArray();
         private static readonly Dictionary<string, string> ActiveWpCycleTags = new(StringComparer.Ordinal);
@@ -703,7 +725,14 @@ namespace TestServerJanitza
         private static int nextWpTagSeed = 1;
         private static SimulationRuntime? Runtime;
         private static SolderMachineSerialHost? SmSerial;
-        private static bool AutoPathToAoiRunning;
+        // Henry: ADDED 2026-08-06 — independent commissioning harness for direct PC ↔ real SEHO
+        // RS232 tests. It does not use SPS/OPC station triggers and is activated only by the operator.
+        private static SehoRs232DirectTestHost? SehoRs232DirectTest;
+        // Henry: F1 now owns the complete nominal carrier cycle, not only the path to AOI.
+        private static bool AutoNominalCycleRunning;
+        // Henry: F7 selects one explicit full-cycle scenario; F1 executes it. Keep the
+        // production-safe AOI-OK route as the default after every simulator restart.
+        private static AutoCycleScenario SelectedAutoCycleScenario = AutoCycleScenario.NominalAoiOk;
         private static readonly string DiagnosticsLogPath = Path.Combine(AppContext.BaseDirectory, "sim_diagnostics.log");
         // Henry: OPC callbacks and the redirected SEHO stdout/stderr callbacks run concurrently.
         // Serialize diagnostics writes so the log can never terminate the simulator with ERROR_SHARING_VIOLATION.
@@ -717,6 +746,16 @@ namespace TestServerJanitza
             var runtime = new SimulationRuntime();
             Runtime = runtime;
             SmSerial = new SolderMachineSerialHost(SimulationConfig.SmSerialPorts);
+            SehoRs232DirectTest = SimulationConfig.SehoRs232DirectTest is { } directTestConfig
+                ? new SehoRs232DirectTestHost(directTestConfig)
+                : null;
+            // Henry: Open the configured simulated SEHO ports immediately, matching a real
+            // machine that is already listening when PaVis transmits the production frame.
+            foreach (var serialStartupMessage in SmSerial.StartAll())
+            {
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] SM serial {serialStartupMessage}");
+                WriteDiagnostics($"SM serial startup {serialStartupMessage}");
+            }
             Console.Title = SimulationConfig.SimulatorTitle;
             // Henry: Append a run marker instead of truncating a file that another local
             // simulator instance may still have open.
@@ -793,6 +832,16 @@ namespace TestServerJanitza
 
                     switch (keyChar)
                     {
+                        // Henry: ADDED 2026-08-06 — Ctrl+F1 deliberately avoids collision with
+                        // station selectors and starts the separate direct SEHO commissioning test.
+                        case var _ when key.Key == ConsoleKey.F1 && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            HandleSehoRs232DirectTest(restart: false);
+                            break;
+                        // Henry: ADDED 2026-08-06 — Ctrl+R always restarts the direct RS232 test,
+                        // including when SEHO never answered START/OK/NOK and a timeout is pending.
+                        case var _ when key.Key == ConsoleKey.R && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            HandleSehoRs232DirectTest(restart: true);
+                            break;
                         case 'M':
                             ToggleMode(janitzaMgr, server);
                             break;
@@ -823,7 +872,7 @@ namespace TestServerJanitza
 
                                 if (key.Key == ConsoleKey.F6 && IsIvpStation(currentStation))
                                 {
-                                    // Henry: Command 4 only loads the Verify dataset. F6 represents
+                                    // Henry: Command 3 only loads the Verify dataset. F6 represents
                                     // the repairer's confirmation and sends the deferred Command 1 result.
                                     var result = runtime.AptoolCamera
                                         .CompleteIvpRepairAsync(currentStation.Name)
@@ -837,19 +886,15 @@ namespace TestServerJanitza
 
                                 if (key.Key == ConsoleKey.F5 && IsSmStation(currentStation))
                                 {
-                                    HandleSmSerialSignal(currentStation, 1, "START");
+                                    // Henry: MODIFIED 2026-08-25 - manual SM tests use the same
+                                    // '+' plus validated PRG_TAG exchange as the automatic route.
+                                    _ = HandleSmModernCycleAsync(currentStation);
                                     continue;
                                 }
 
-                                if (key.Key == ConsoleKey.F6 && IsSmStation(currentStation))
+                                if ((key.Key == ConsoleKey.F6 || key.Key == ConsoleKey.F7) && IsSmStation(currentStation))
                                 {
-                                    HandleSmSerialSignal(currentStation, 2, "OK");
-                                    continue;
-                                }
-
-                                if (key.Key == ConsoleKey.F7 && IsSmStation(currentStation))
-                                {
-                                    HandleSmSerialSignal(currentStation, 3, "NOK");
+                                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> no final RS232 OK/NOK exists in the modern SEHO protocol.");
                                     continue;
                                 }
 
@@ -881,15 +926,14 @@ namespace TestServerJanitza
                                 // provides the same BOARD_REQUEST action without conflicting with station selectors.
                                 if ((key.Key == ConsoleKey.F11 || key.Key == ConsoleKey.Enter) && IsAoiStation(currentStation))
                                 {
-                                    // Henry: First BOARD_REQUEST integration slice is manual on purpose.
-                                    // It tests GÖPEL simulator -> APtool -> LS without changing AOI_Routine yet.
-                                    var requestId = Guid.NewGuid().ToString("N")[..8];
+                                    // Henry: Send the final BOARD_REQUEST without REQUEST_ID so the
+                                    // manual test uses the same telegram agreed for production.
                                     var boardResult = runtime.AptoolCamera
-                                        .SendBoardRequestAsync(currentStation.Name, requestId)
+                                        .SendBoardRequestAsync(currentStation.Name)
                                         .GetAwaiter()
                                         .GetResult();
                                     Console.WriteLine(boardResult.Success
-                                        ? $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD_REQUEST sent REQUEST_ID={requestId}"
+                                        ? $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD_REQUEST sent"
                                         : $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> BOARD_REQUEST failed: {boardResult.Detail}");
                                     continue;
                                 }
@@ -904,6 +948,23 @@ namespace TestServerJanitza
                                     continue;
                                 }
 
+                                if (key.Key == ConsoleKey.F7 && currentStation.Kind == StationKind.WP)
+                                {
+                                    // Henry: Select the next complete lifecycle without changing
+                                    // Base.xml or rebuilding between AOI/IVP routing tests.
+                                    SelectedAutoCycleScenario = SelectedAutoCycleScenario switch
+                                    {
+                                        AutoCycleScenario.NominalAoiOk => AutoCycleScenario.AoiNokIvpOk,
+                                        AutoCycleScenario.AoiNokIvpOk => AutoCycleScenario.AoiNokIvpNok,
+                                        AutoCycleScenario.AoiNokIvpNok => AutoCycleScenario.AoiTestMode,
+                                        AutoCycleScenario.AoiTestMode => AutoCycleScenario.AoiNokIvpApModeBypass,
+                                        _ => AutoCycleScenario.NominalAoiOk
+                                    };
+                                    Console.WriteLine(
+                                        $"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> F1 scenario selected: {SelectedAutoCycleScenario}");
+                                    continue;
+                                }
+
                                 if (key.Key == ConsoleKey.F1)
                                 {
                                     if (currentStation.Kind != StationKind.WP)
@@ -912,13 +973,15 @@ namespace TestServerJanitza
                                         continue;
                                     }
 
-                                    if (AutoPathToAoiRunning)
+                                    if (AutoNominalCycleRunning)
                                     {
-                                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> F1 auto path ignored: another auto path is already running.");
+                                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {currentStation.Name} -> F1 nominal cycle ignored: another automatic cycle is already running.");
                                         continue;
                                     }
 
-                                    _ = RunAutoPathToAoiAsync(currentStation, janitzaMgr, server, runtime);
+                                    // Henry: F1 runs the explicit scenario selected with F7.
+                                    _ = RunAutoNominalCycleAsync(currentStation, janitzaMgr, server, runtime,
+                                        SelectedAutoCycleScenario);
                                     continue;
                                 }
 
@@ -1006,6 +1069,7 @@ namespace TestServerJanitza
                 // Henry: Dispose persistent SM serial workers on simulator shutdown so COM ports are released
                 // cleanly before the next debug session or rebuild.
                 SmSerial?.Dispose();
+                SehoRs232DirectTest?.Dispose();
                 runtime.AptoolCamera.StopAsync().GetAwaiter().GetResult();
                 runtime.Aoi.StopAsync().GetAwaiter().GetResult();
                 runtime.Wpt.StopAsync().GetAwaiter().GetResult();
@@ -1034,7 +1098,9 @@ namespace TestServerJanitza
                 Console.WriteLine($"[PRODUCTION] WPT -> {SimulationConfig.WptServerHost}:{SimulationConfig.WptServerPort}");
                 Console.WriteLine();
                 ConsoleDashboard.PrintStatus(runtime, "N/A (OPC disabled)");
-                Console.WriteLine("[H] Refresh status   [Q] Quit");
+                // Henry: ADDED 2026-08-06 — expose the standalone SEHO test controls in the
+                // production profile too, where no station/OPC help screen is otherwise shown.
+                Console.WriteLine("[Ctrl+F1] Start SEHO RS232 test   [Ctrl+R] Restart test   [H] Refresh status   [Q] Quit");
 
                 bool running = true;
                 while (running)
@@ -1042,13 +1108,21 @@ namespace TestServerJanitza
                     var key = Console.ReadKey(intercept: true);
                     switch (char.ToUpperInvariant(key.KeyChar))
                     {
+                        // Henry: ADDED 2026-08-06 — production profile has no OPC station loop,
+                        // but must still expose the same standalone SEHO RS232 commissioning test.
+                        case var _ when key.Key == ConsoleKey.F1 && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            HandleSehoRs232DirectTest(restart: false);
+                            break;
+                        case var _ when key.Key == ConsoleKey.R && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            HandleSehoRs232DirectTest(restart: true);
+                            break;
                         case 'Q':
                             Console.WriteLine("Stopping...");
                             running = false;
                             break;
                         case 'H':
                             ConsoleDashboard.PrintStatus(runtime, "N/A (OPC disabled)");
-                            Console.WriteLine("[H] Refresh status   [Q] Quit");
+                            Console.WriteLine("[Ctrl+F1] Start SEHO RS232 test   [Ctrl+R] Restart test   [H] Refresh status   [Q] Quit");
                             break;
                     }
                 }
@@ -1056,6 +1130,7 @@ namespace TestServerJanitza
         finally
         {
             SmSerial?.Dispose();
+            SehoRs232DirectTest?.Dispose();
             runtime.Wpt.StopAsync().GetAwaiter().GetResult();
             runtime.AptoolCamera.StopAsync().GetAwaiter().GetResult();
             runtime.Rfid.StopAsync().GetAwaiter().GetResult();
@@ -1108,96 +1183,357 @@ namespace TestServerJanitza
             PrintAoiState(station, "AOI bTriggerP=True, bSensorP=True");
         }
 
-        private static async Task RunAutoPathToAoiAsync(StationNodes wpStation, JanitzaNodeManager manager,
-                                                        OpcServer server, SimulationRuntime runtime)
+        // Henry: Run one complete nominal carrier lifecycle through the real LS handshakes.
+        // The simulator supplies physical/SPS/Göpel events only; LS remains responsible for
+        // SMfin, AOIfin, AOIres, routing, return traceability and final TAG deletion.
+        private static async Task RunAutoNominalCycleAsync(StationNodes wpStation,
+                                                           JanitzaNodeManager manager,
+                                                           OpcServer server,
+                                                           SimulationRuntime runtime,
+                                                           AutoCycleScenario scenario)
         {
-            if (!TryResolveAutoPathStations(wpStation, manager, out var tsStation, out var smStation, out var aoiStation, out var rejectReason))
+            if (!TryResolveAutoCycleRoute(wpStation, manager, out var route, out var rejectReason))
             {
-                // Henry: The complete WP-to-AOI macro is bound to F1; keep diagnostics aligned
-                // with the actual key so local test failures are not confused with BOARD_REQUEST F11.
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path rejected: {rejectReason}");
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 nominal cycle rejected: {rejectReason}");
                 return;
             }
 
-            AutoPathToAoiRunning = true;
+            AutoNominalCycleRunning = true;
             try
             {
-                // Henry: This macro intentionally reuses the same key-action handlers as the
-                // manual test path so Janitza still sees the normal trigger sequence. Keep the
-                // timing conservative so PaVis can acknowledge each phase like in manual use.
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path start: WP={wpStation.Name} TS={tsStation!.Name} SM={smStation!.Name} AOI={aoiStation!.Name}");
+                Console.WriteLine(
+                    $"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 nominal cycle start: " +
+                    $"scenario={scenario} WP={route!.Wp.Name} TSF={route.Tsf.Name} SM={route.Sm.Name} " +
+                    $"AOI={route.Aoi.Name} M_TSB={route.MiddleTsb.Name} IVP={route.Ivp.Name} TSB={route.ReturnTsb.Name}");
+
+                bool isAoiTestMode = scenario == AutoCycleScenario.AoiTestMode;
+                bool expectsAoiNok = scenario is AutoCycleScenario.AoiNokIvpOk
+                    or AutoCycleScenario.AoiNokIvpNok
+                    or AutoCycleScenario.AoiNokIvpApModeBypass;
+                bool usesIvpRepair = scenario is AutoCycleScenario.AoiNokIvpOk
+                    or AutoCycleScenario.AoiNokIvpNok;
+                bool bypassesIvp = scenario == AutoCycleScenario.AoiNokIvpApModeBypass;
+                var aoiResultScenario = expectsAoiNok
+                    ? AoiBoardResultScenario.ForceNok
+                    : AoiBoardResultScenario.ForceOk;
+
+                if (!runtime.AptoolCamera.SetBoardResultScenario(route.Aoi.Name, aoiResultScenario))
+                {
+                    Console.WriteLine(
+                        $"[{DateTime.Now:HH:mm:ss}] {route.Aoi.Name} -> F1 nominal cycle aborted: " +
+                        "no AOI camera simulator is configured for this station.");
+                    return;
+                }
+
+                if (!runtime.AptoolCamera.SetIvpRepairResultScenario(
+                        route.Ivp.Name,
+                        scenario == AutoCycleScenario.AoiNokIvpNok
+                            ? IvpRepairResultScenario.Nok
+                            : IvpRepairResultScenario.Ok))
+                {
+                    AbortAutoCycle(route.Ivp.Name, "no IVP camera simulator is configured for this station");
+                    return;
+                }
+
+                // Henry: The bypass scenario is decided by the real paired IVP OPC bit at M_TSB.
+                // All other scenarios explicitly restore repair mode before starting the carrier.
+                SetFieldValue(GetMutableStationData(route.Ivp), "bAPModeEin", bypassesIvp);
+                SetFieldValue(GetMutableStationData(route.Ivp), "bBufferReady", false);
+                ApplyStationChanges(route.Ivp, server);
+
+                // Henry: A previous manual cycle may leave iRichtungOK and the last released
+                // RFID cached. F1 must prove that this run produced a fresh release instead of
+                // silently forwarding the preceding carrier after an early WP abort.
+                string? releasedTagBeforeCycle = LastReleasedWpTag;
+                var wpInitialData = GetMutableStationData(wpStation);
+                SetFieldValue(wpInitialData, "iRichtungOK", (ushort)0);
+                ApplyStationChanges(wpStation, server);
 
                 HandleStationAction(wpStation, 'X', server);
                 await Task.Delay(2000);
 
                 if (!await WaitForWpStart2ReadyAsync(wpStation, 25000))
                 {
-                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path aborted: WP never became ready for Start2.");
+                    AbortAutoCycle(wpStation.Name, "WP never became ready for Start2");
                     return;
                 }
 
                 HandleStationAction(wpStation, 'Z', server);
-                if (!await WaitForWpReleaseReadyAsync(wpStation, 20000))
+                if (!await WaitForWpDirectionReadyAsync(wpStation, 20000))
                 {
-                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path aborted: WP never produced iRichtung/bFreigabe2 after Start2.");
+                    AbortAutoCycle(wpStation.Name, "WP never produced a new iRichtung after Start2");
                     return;
                 }
 
                 HandleStationAction(wpStation, 'I', server);
+                if (!await WaitForWpFinalReleaseAsync(wpStation, 10000))
+                {
+                    AbortAutoCycle(wpStation.Name, "LS never set bFreigabe2=True after direction acknowledgement");
+                    return;
+                }
+
+                if (!await ReleaseAutoWpStationAsync(wpStation, server))
+                {
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(LastReleasedWpTag) ||
+                    string.Equals(LastReleasedWpTag, releasedTagBeforeCycle, StringComparison.OrdinalIgnoreCase))
+                {
+                    AbortAutoCycle(wpStation.Name, "no fresh WP tag was released; downstream stations were not triggered");
+                    return;
+                }
+
+                string cycleTag = LastReleasedWpTag;
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> nominal TAG={cycleTag} released toward TSF");
+
+                if (!await RunTsTransferAsync(route.Tsf, server, null, "TSF to SM"))
+                {
+                    return;
+                }
+
+                // Henry: MODIFIED 2026-08-27 - require the previous LS release to be cleared
+                // before injecting the next SM carrier. Otherwise a stale bFreigabe=True makes
+                // the simulator send '+' before SM_Routine has armed its RS232 receive wait.
+                if (!await WaitForStationBoolAsync(route.Sm, "bFreigabe", false, 10000))
+                {
+                    AbortAutoCycle(route.Sm.Name, "stale bFreigabe=True from the previous SM cycle");
+                    return;
+                }
+
+                HandleStationAction(route.Sm, 'T', server);
+                if (!await WaitForStationBoolAsync(route.Sm, "bFreigabe", true, 20000))
+                {
+                    AbortAutoCycle(route.Sm.Name, "LS did not release the SM cycle with bFreigabe=True");
+                    return;
+                }
+
+                // Henry: MODIFIED 2026-08-27 - bFreigabe and the RS232 receive wait are armed a
+                // few milliseconds apart inside PaVis. Model the physical SEHO reaction time so
+                // its one-shot '+' cannot arrive inside that small window and be discarded.
+                await Task.Delay(300);
+
+                // Henry: MODIFIED 2026-08-25 - simulate the final SEHO protocol, not the old
+                // 1/2/3 handshake. '+' starts the machine; the LS must answer with the exact
+                // STX+programme+'-'+current TagId+ETX frame before this route may reach AOI.
+                int smTransportIndex = GetTransportIndexForStation(route.Sm);
+                string smStartDetails = "serial host not initialized";
+                if (SmSerial is null || !SmSerial.TryBeginModernCycle(smTransportIndex, out smStartDetails))
+                {
+                    AbortAutoCycle(route.Sm.Name, $"SEHO START '+' failed: {smStartDetails}");
+                    return;
+                }
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {route.Sm.Name} -> SEHO modern START: {smStartDetails}");
+
+                var smPayloadResult = await SmSerial.WaitForModernPayloadAsync(smTransportIndex, 20000);
+                WriteDiagnostics($"SM modern payload {route.Sm.Name} success={smPayloadResult.Success} details={smPayloadResult.Message}");
+                if (!smPayloadResult.Success)
+                {
+                    AbortAutoCycle(route.Sm.Name, $"invalid/missing SEHO PRG_TAG response: {smPayloadResult.Message}");
+                    return;
+                }
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {route.Sm.Name} -> SEHO payload validated: {smPayloadResult.Message}");
+
+                // Henry: The physical RFID simulator uses its own token, while PaVis sends the
+                // MariaDB TAG_ID to SEHO. The XML result must reference the latter or LS cannot
+                // correlate it with the pending production carrier.
+                string sehoTagId = smPayloadResult.TagId;
+                WriteDiagnostics(
+                    $"SM identity mapping {route.Sm.Name} rawRfid={cycleTag} resolvedTagId={sehoTagId} program={smPayloadResult.Program}");
+
+                // Henry: MODIFIED 2026-08-26 - PRG_TAG releases the physical SM route. BDE/XML
+                // remains asynchronous traceability and must not prevent this test from reaching AOI.
+                var bdeResult = await SehoBdeSimulationClient
+                    .CreateResultAsync(SimulationConfig.SehoBdeSimulation, sehoTagId)
+                    .ConfigureAwait(false);
+                WriteDiagnostics($"SM BDE bridge {route.Sm.Name} success={bdeResult.Success} details={bdeResult.Detail}");
+                if (!bdeResult.Success)
+                {
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {route.Sm.Name} -> WARNING: SEHO BDE/XML not created; route continues to AOI: {bdeResult.Detail}");
+                }
+                else
+                {
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {route.Sm.Name} -> SEHO BDE/XML requested: {bdeResult.Detail}");
+                }
+
+                // Henry: MODIFIED 2026-08-26 - allow normal XML pickup briefly, but do not make
+                // the simulated transport depend on it. AOI now checks the accepted SMfin gate.
+                await Task.Delay(bdeResult.Success ? 2500 : 500);
+
+                HandleStationAction(route.Sm, '0', server);
                 await Task.Delay(1500);
 
-                HandleStationAction(wpStation, '0', server);
-                await Task.Delay(2000);
+                if (isAoiTestMode)
+                {
+                    // Henry: Latch the confirmed SPS test bit before the AOI entry trigger.
+                    SetFieldValue(GetMutableStationData(route.Aoi), "bAOI_TestModeAktiv", true);
+                    ApplyStationChanges(route.Aoi, server);
+                }
 
-                HandleStationAction(tsStation!, 'T', server);
-                await Task.Delay(2500);
-
-                HandleStationAction(tsStation!, 'I', server);
-                await Task.Delay(1200);
-
-                HandleStationAction(tsStation!, '0', server);
-                await Task.Delay(1800);
-
-                HandleStationAction(smStation!, 'T', server);
-                await Task.Delay(2500);
-
-                HandleSmSerialSignal(smStation!, 1, "START");
-                await Task.Delay(1800);
-
-                HandleSmSerialSignal(smStation!, 2, "OK");
-                await Task.Delay(1800);
-
-                HandleStationAction(smStation!, '0', server);
-                await Task.Delay(1500);
-
-                HandleStationAction(aoiStation!, 'T', server);
-                await Task.Delay(2500);
+                HandleStationAction(route.Aoi, 'T', server);
+                if (!await WaitForStationBoolAsync(route.Aoi, "bFreigabe", true, 25000))
+                {
+                    AbortAutoCycle(route.Aoi.Name, "LS did not release the AOI entry with bFreigabe=True");
+                    return;
+                }
 
                 // Henry: Janitza THT no longer receives bEinlaufAOI/bTriggerP/bSensorP
                 // from SPS. F1 must exercise the real BOARD_REQUEST transport instead
                 // of silently testing the obsolete intermediate-position helper.
-                var requestId = Guid.NewGuid().ToString("N")[..8];
                 var boardRequest = await runtime.AptoolCamera
-                    .SendBoardRequestAsync(aoiStation!.Name, requestId)
+                    .SendBoardRequestAsync(route.Aoi.Name)
                     .ConfigureAwait(false);
                 if (!boardRequest.Success)
                 {
-                    Console.WriteLine(
-                        $"[{DateTime.Now:HH:mm:ss}] {aoiStation.Name} -> F1 auto path aborted: BOARD_REQUEST failed: {boardRequest.Detail}");
+                    AbortAutoCycle(route.Aoi.Name, $"BOARD_REQUEST failed: {boardRequest.Detail}");
                     return;
                 }
                 Console.WriteLine(
-                    $"[{DateTime.Now:HH:mm:ss}] {aoiStation.Name} -> F1 BOARD_REQUEST sent REQUEST_ID={requestId}");
-                await Task.Delay(7000);
+                    $"[{DateTime.Now:HH:mm:ss}] {route.Aoi.Name} -> F1 BOARD_REQUEST sent");
 
-                HandleStationAction(aoiStation!, '0', server);
-                await Task.Delay(1500);
+                if (!await WaitForAoiResponseSentAsync(runtime, route.Aoi.Name, 30000))
+                {
+                    AbortAutoCycle(route.Aoi.Name, "simulated Göpel result was not sent within 30 seconds");
+                    return;
+                }
 
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 auto path finished: WP -> TS -> SM OK -> AOI OK completed. Continue Rücklauf/TSB manually.");
+                // Henry: APtool forwards the camera result asynchronously to LS and exposes no
+                // dedicated completion acknowledgement. This short settling window follows the
+                // confirmed camera response; it does not replace any SPS handshake.
+                await Task.Delay(2500);
+
+                HandleStationAction(route.Aoi, '0', server);
+                // Henry: MODIFIED 2026-08-27 - a camera response being sent does not prove that
+                // LS accepted it. Wait for the AOI routine to return to its ready state after the
+                // physical sensor clears; otherwise an invalid response could inject a phantom
+                // carrier into M_TSB while AOI is still waiting for corrected GÖPEL data.
+                if (!await WaitForAoiCycleAcceptedAsync(route.Aoi, 30000))
+                {
+                    AbortAutoCycle(route.Aoi.Name,
+                        "LS did not accept/finish the AOI result; M_TSB was not triggered");
+                    return;
+                }
+
+                await Task.Delay(750);
+
+                bool routesToIvp = usesIvpRepair || isAoiTestMode;
+                if (routesToIvp)
+                {
+                    // Henry: M_TSB intentionally waits for physical IVP readiness before it
+                    // publishes direction 2. Announce readiness before starting that transfer.
+                    SetFieldValue(GetMutableStationData(route.Ivp), "bBufferReady", true);
+                    ApplyStationChanges(route.Ivp, server);
+                }
+
+                ushort expectedMiddleDirection = routesToIvp ? (ushort)2 : (ushort)1;
+                string middleStage = routesToIvp
+                    ? (isAoiTestMode ? "AOI TestMode to IVP" : "AOI NOK to IVP")
+                    : (bypassesIvp ? "AOI NOK bypasses IVP AP mode" : "AOI OK to AP conveyor");
+                if (!await RunTsTransferAsync(route.MiddleTsb, server, expectedMiddleDirection, middleStage))
+                {
+                    return;
+                }
+
+                if (isAoiTestMode)
+                {
+                    SetFieldValue(GetMutableStationData(route.Ivp), "bBufferReady", false);
+                    ApplyStationChanges(route.Ivp, server);
+                    HandleStationAction(route.Ivp, 'T', server);
+                    if (!await WaitForStationBoolAsync(route.Ivp, "bFreigabe", true, 30000))
+                    {
+                        AbortAutoCycle(route.Ivp.Name,
+                            "AOI TestMode frame was not accepted for local removal");
+                        return;
+                    }
+
+                    await Task.Delay(1500);
+                    HandleStationAction(route.Ivp, '0', server);
+                    await Task.Delay(2500);
+                    Console.WriteLine(
+                        $"[{DateTime.Now:HH:mm:ss}] {route.Ivp.Name} -> F1 cycle completed: " +
+                        $"AOI TestMode frame removed and TAG deletion requested | TAG={cycleTag}");
+                    return;
+                }
+
+                if (usesIvpRepair)
+                {
+                    SetFieldValue(GetMutableStationData(route.Ivp), "bBufferReady", false);
+                    ApplyStationChanges(route.Ivp, server);
+                    HandleStationAction(route.Ivp, 'T', server);
+
+                    if (!await WaitForIvpRepairPendingAsync(runtime, route.Ivp.Name, 30000))
+                    {
+                        AbortAutoCycle(route.Ivp.Name,
+                            "IVP did not receive/store the Göpel Command 3 Verify request");
+                        return;
+                    }
+
+                    var repairResult = await runtime.AptoolCamera
+                        .CompleteIvpRepairAsync(route.Ivp.Name)
+                        .ConfigureAwait(false);
+                    if (!repairResult.Success)
+                    {
+                        AbortAutoCycle(route.Ivp.Name,
+                            $"simulated IVP repair completion failed: {repairResult.Detail}");
+                        return;
+                    }
+
+                    if (!await RunIvpExitAsync(route.Ivp, server))
+                    {
+                        return;
+                    }
+
+                    // Henry: The same physical M_TSB receives the repaired carrier again.
+                    // IVPused=True must now override a remaining AOI NOK and select AP return.
+                    if (!await RunTsTransferAsync(route.MiddleTsb, server, 1,
+                            "IVP return to AP conveyor"))
+                    {
+                        return;
+                    }
+                }
+
+                // Henry: The origin WP must explicitly announce that its return buffer can
+                // receive the carrier. Without this SPS input, LS correctly routes the frame
+                // onward to the next AP instead of selecting the direct WP entry.
+                SetFieldValue(GetMutableStationData(route.Wp), "bBufferReady", true);
+                ApplyStationChanges(route.Wp, server);
+                WriteDiagnostics($"F1 return target ready station={route.Wp.Name} bBufferReady=True tag={cycleTag}");
+                await Task.Delay(750);
+
+                if (!await RunTsTransferAsync(route.ReturnTsb, server, 1, "return conveyor into origin WP"))
+                {
+                    return;
+                }
+
+                SetFieldValue(GetMutableStationData(route.Wp), "bBufferReady", false);
+                ApplyStationChanges(route.Wp, server);
+                HandleStationAction(route.Wp, 'T', server);
+                // Henry: AOI-NOK returns deliberately require a real APtool operator
+                // confirmation. Give the user time to inspect and confirm the styled dialog.
+                int wpReturnTimeoutMs = expectsAoiNok ? 120000 : 30000;
+                if (!await WaitForStationBoolAsync(route.Wp, "bFreigabe", true, wpReturnTimeoutMs))
+                {
+                    AbortAutoCycle(route.Wp.Name,
+                        $"WP return did not reach READY_REMOVE/bFreigabe=True within {wpReturnTimeoutMs / 1000} seconds");
+                    return;
+                }
+
+                Console.WriteLine(
+                    $"[{DateTime.Now:HH:mm:ss}] {route.Wp.Name} -> return save complete; simulate physical removal TAG={cycleTag}");
+                HandleStationAction(route.Wp, '0', server);
+                await Task.Delay(2500);
+
+                Console.WriteLine(
+                    $"[{DateTime.Now:HH:mm:ss}] {route.Wp.Name} -> F1 nominal cycle completed: " +
+                    $"scenario={scenario} -> origin WP return | TAG={cycleTag}");
             }
             finally
             {
-                AutoPathToAoiRunning = false;
+                // Henry: An aborted macro must never leave a simulated RFID or SPS input at
+                // several stations. Clear only simulator-owned inputs; LS outputs such as
+                // bFreigabe and iRichtung remain under LS control.
+                CleanupAutoNominalCycleInputs(route, server);
+                AutoNominalCycleRunning = false;
             }
         }
 
@@ -1217,15 +1553,12 @@ namespace TestServerJanitza
             return IsWpReadyForStart2(wpStation, out _);
         }
 
-        private static async Task<bool> WaitForWpReleaseReadyAsync(StationNodes wpStation, int timeoutMs)
+        private static async Task<bool> WaitForWpDirectionReadyAsync(StationNodes wpStation, int timeoutMs)
         {
             var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             while (DateTime.UtcNow < until)
             {
-                var nodeData = GetStationNodeData(wpStation);
-                if (GetFieldValue(nodeData, "bFreigabe2", false) ||
-                    GetLiveDirection(wpStation) > 0 ||
-                    GetFieldValue(nodeData, "iRichtungOK", (ushort)0) > 0)
+                if (GetLiveDirection(wpStation) > 0)
                 {
                     return true;
                 }
@@ -1233,23 +1566,398 @@ namespace TestServerJanitza
                 await Task.Delay(500);
             }
 
-            var finalNodeData = GetStationNodeData(wpStation);
-            return GetFieldValue(finalNodeData, "bFreigabe2", false) ||
-                   GetLiveDirection(wpStation) > 0 ||
-                   GetFieldValue(finalNodeData, "iRichtungOK", (ushort)0) > 0;
+            return GetLiveDirection(wpStation) > 0;
         }
 
-        private static bool TryResolveAutoPathStations(
+        // Henry: Direction availability is not the final conveyor release. Wait for the
+        // explicit LS bFreigabe2 output after iRichtungOK before removing the WP carrier.
+        private static async Task<bool> WaitForWpFinalReleaseAsync(StationNodes wpStation, int timeoutMs)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                if (GetFieldValue(GetStationNodeData(wpStation), "bFreigabe2", false))
+                {
+                    return true;
+                }
+
+                await Task.Delay(250);
+            }
+
+            return GetFieldValue(GetStationNodeData(wpStation), "bFreigabe2", false);
+        }
+
+        // Henry: F1 must simulate only the physical WP departure after the direction ACK.
+        // The generic key-0 reset also clears LS-owned release/direction outputs too early,
+        // which makes LS use its sensor fallback and lets TSF receive the carrier before the
+        // APtool WP page has returned to its idle state.
+        private static async Task<bool> ReleaseAutoWpStationAsync(StationNodes wpStation,
+                                                                  OpcServer server)
+        {
+            // Keep iRichtungOK visible long enough for the asynchronous WP routine to read it.
+            await Task.Delay(1500);
+
+            var data = GetMutableStationData(wpStation);
+            if (!GetFieldValue(GetStationNodeData(wpStation), "bFreigabe2", false))
+            {
+                AbortAutoCycle(wpStation.Name,
+                    "WP release disappeared before the simulated carrier departure");
+                return false;
+            }
+
+            SetLastReleasedWpTag(wpStation);
+            Runtime?.Wpt.ClearStart2Ready(wpStation.Name);
+            Runtime?.AptoolCamera.ClearStart2Ready(wpStation.Name);
+            SetFieldValue(data, "bSensor2", false);
+            SetFieldValue(data, "bTrigger2", false);
+            SetFieldValue(data, "bTrigger3", false);
+            ApplyStationChanges(wpStation, server);
+            ClearStationRfidReader(wpStation);
+            WriteDiagnostics(
+                $"F1 WP physical departure station={wpStation.Name} bSensor2=False tag={LastReleasedWpTag}");
+            ActiveWpCycleTags.Remove(wpStation.Name);
+
+            var until = DateTime.UtcNow.AddSeconds(12);
+            while (DateTime.UtcNow < until)
+            {
+                var liveData = GetStationNodeData(wpStation);
+                if (!GetFieldValue(liveData, "bSensor2", true) &&
+                    !GetFieldValue(liveData, "bFreigabe2", true) &&
+                    GetFieldValue(liveData, "iRichtung", (ushort)1) == 0 &&
+                    GetFieldValue(liveData, "iRichtungOK", (ushort)1) == 0)
+                {
+                    // Leave a short UI settling window after the LS completed its own reset.
+                    await Task.Delay(1000);
+                    return true;
+                }
+
+                await Task.Delay(200);
+            }
+
+            AbortAutoCycle(wpStation.Name,
+                "LS did not clear bFreigabe2/iRichtung after the WP carrier left bSensor2");
+            return false;
+        }
+
+        // Henry: Use one generic OPC wait for automatic steps. A timeout aborts the macro at
+        // the current station instead of blindly injecting the next physical carrier event.
+        private static async Task<bool> WaitForStationBoolAsync(StationNodes station,
+                                                                string fieldName,
+                                                                bool expectedValue,
+                                                                int timeoutMs)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                if (GetFieldValue(GetStationNodeData(station), fieldName, !expectedValue) == expectedValue)
+                {
+                    return true;
+                }
+
+                await Task.Delay(250);
+            }
+
+            return GetFieldValue(GetStationNodeData(station), fieldName, !expectedValue) == expectedValue;
+        }
+
+        // Henry: A TS transfer is complete only after LS has observed iRichtungOK, the simulated
+        // carrier has left bSensor, and LS has cleared its release/direction outputs.
+        private static async Task<bool> WaitForTsResetAsync(StationNodes station, int timeoutMs)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                var data = GetStationNodeData(station);
+                if (!GetFieldValue(data, "bSensor", true) &&
+                    !GetFieldValue(data, "bFreigabe", true) &&
+                    GetFieldValue(data, "iRichtung", (ushort)1) == 0 &&
+                    GetFieldValue(data, "iRichtungOK", (ushort)1) == 0)
+                {
+                    return true;
+                }
+
+                await Task.Delay(200);
+            }
+
+            var finalData = GetStationNodeData(station);
+            return !GetFieldValue(finalData, "bSensor", true) &&
+                   !GetFieldValue(finalData, "bFreigabe", true) &&
+                   GetFieldValue(finalData, "iRichtung", (ushort)1) == 0 &&
+                   GetFieldValue(finalData, "iRichtungOK", (ushort)1) == 0;
+        }
+
+        // Henry: Simulate only the physical TS departure. Do not use the generic key-0 reset
+        // here because it also overwrites LS-owned outputs before LS can evaluate the ACK.
+        private static async Task<bool> ReleaseAutoTsStationAsync(StationNodes station,
+                                                                  OpcServer server,
+                                                                  string stage)
+        {
+            await Task.Delay(1500);
+            var sensorData = GetMutableStationData(station);
+            SetFieldValue(sensorData, "bTrigger", false);
+            SetFieldValue(sensorData, "bSensor", false);
+            ApplyStationChanges(station, server);
+            ClearStationRfidReader(station);
+            WriteDiagnostics($"F1 TS physical departure station={station.Name} stage={stage} bSensor=False");
+
+            if (await WaitForTsResetAsync(station, 12000))
+            {
+                await Task.Delay(750);
+                return true;
+            }
+
+            AbortAutoCycle(station.Name,
+                $"{stage}: LS did not clear bFreigabe/iRichtung after bSensor=False");
+            return false;
+        }
+
+        // Henry: Every TS in the nominal macro uses the real direction acknowledgement and
+        // bFreigabe handshake. expectedDirection is null only at TSF, where the selected SM
+        // can legitimately require either the direct or cross-conveyor route.
+        private static async Task<bool> RunTsTransferAsync(StationNodes station,
+                                                           OpcServer server,
+                                                           ushort? expectedDirection,
+                                                           string stage)
+        {
+            HandleStationAction(station, 'T', server);
+            if (!await WaitForWpDirectionReadyAsync(station, 20000))
+            {
+                AbortAutoCycle(station.Name, $"{stage}: LS did not provide iRichtung");
+                return false;
+            }
+
+            ushort actualDirection = GetLiveDirection(station);
+            if (expectedDirection.HasValue && actualDirection != expectedDirection.Value)
+            {
+                AbortAutoCycle(station.Name,
+                    $"{stage}: expected iRichtung={expectedDirection.Value}, received {actualDirection}. " +
+                    "Check AOI result, routing data and IVP stress helpers.");
+                return false;
+            }
+
+            // Henry: LS publishes bFreigabe before waiting for the SPS direction ACK. Waiting
+            // here prevents F1 from mistaking a release left over from another station phase.
+            if (!await WaitForStationBoolAsync(station, "bFreigabe", true, 15000))
+            {
+                AbortAutoCycle(station.Name, $"{stage}: LS did not set bFreigabe=True before iRichtungOK");
+                return false;
+            }
+
+            HandleStationAction(station, 'I', server);
+            if (GetFieldValue(GetStationNodeData(station), "iRichtungOK", (ushort)0) != actualDirection)
+            {
+                AbortAutoCycle(station.Name,
+                    $"{stage}: simulator could not latch iRichtungOK={actualDirection}");
+                return false;
+            }
+
+            Console.WriteLine(
+                $"[{DateTime.Now:HH:mm:ss}] {station.Name} -> F1 {stage} released iRichtung={actualDirection}");
+            return await ReleaseAutoTsStationAsync(station, server, stage);
+        }
+
+        private static async Task<bool> WaitForIvpRepairPendingAsync(SimulationRuntime runtime,
+                                                                     string stationName,
+                                                                     int timeoutMs)
+        {
+            // Henry: Command 3 only opens the Verify dataset. Do not simulate the worker's
+            // Command 1 confirmation until the IVP camera bridge has stored that request.
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                var snapshot = runtime.AptoolCamera.GetSnapshots()
+                    .FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+                if (snapshot?.IvpRepairPending == true)
+                {
+                    return true;
+                }
+
+                await Task.Delay(250);
+            }
+
+            return false;
+        }
+
+        private static async Task<bool> RunIvpExitAsync(StationNodes station, OpcServer server)
+        {
+            // Henry: A valid Command 1 is saved asynchronously by LS. Keep bSensor2 present and
+            // repeat the physical button pulse until IVP reaches WAIT_EXIT and sets bFreigabe2.
+            await Task.Delay(1500);
+            var exitData = GetMutableStationData(station);
+            SetFieldValue(exitData, "bSensor2", true);
+            ApplyStationChanges(station, server);
+
+            var until = DateTime.UtcNow.AddSeconds(35);
+            while (DateTime.UtcNow < until)
+            {
+                var liveData = GetStationNodeData(station);
+                if (GetFieldValue(liveData, "bFreigabe2", false) && GetLiveDirection(station) > 0)
+                {
+                    break;
+                }
+
+                SetFieldValue(GetMutableStationData(station), "bTrigger2", true);
+                ApplyStationChanges(station, server);
+                await Task.Delay(600);
+                SetFieldValue(GetMutableStationData(station), "bTrigger2", false);
+                ApplyStationChanges(station, server);
+                await Task.Delay(900);
+            }
+
+            ushort direction = GetLiveDirection(station);
+            if (!GetFieldValue(GetStationNodeData(station), "bFreigabe2", false) || direction == 0)
+            {
+                AbortAutoCycle(station.Name,
+                    "IVP did not reach WAIT_EXIT/bFreigabe2 after the simulated Command 1 result");
+                return false;
+            }
+
+            SetFieldValue(GetMutableStationData(station), "iRichtungOK", direction);
+            ApplyStationChanges(station, server);
+            await Task.Delay(1500);
+
+            var departureData = GetMutableStationData(station);
+            SetFieldValue(departureData, "bTrigger2", false);
+            SetFieldValue(departureData, "bSensor2", false);
+            SetFieldValue(departureData, "bSensor", false);
+            ApplyStationChanges(station, server);
+            ClearStationRfidReader(station);
+            WriteDiagnostics(
+                $"F1 IVP physical departure station={station.Name} direction={direction} bSensor2=False");
+
+            var resetUntil = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < resetUntil)
+            {
+                var liveData = GetStationNodeData(station);
+                if (!GetFieldValue(liveData, "bFreigabe2", true) &&
+                    GetFieldValue(liveData, "iRichtung", (ushort)1) == 0 &&
+                    GetFieldValue(liveData, "iRichtungOK", (ushort)1) == 0)
+                {
+                    await Task.Delay(1000);
+                    return true;
+                }
+
+                await Task.Delay(200);
+            }
+
+            AbortAutoCycle(station.Name,
+                "LS did not reset the IVP exit outputs after bSensor2=False");
+            return false;
+        }
+
+        // Henry: Keep F1 cleanup idempotent so success and every early return leave no ghost
+        // carrier. This touches only SPS inputs generated by the simulator and RFID antennas.
+        private static void CleanupAutoNominalCycleInputs(AutoCycleRoute? route, OpcServer server)
+        {
+            if (route is null) return;
+
+            var stations = new[] { route.Wp, route.Tsf, route.Sm, route.Aoi, route.MiddleTsb, route.ReturnTsb }
+                .DistinctBy(x => x.Name, StringComparer.OrdinalIgnoreCase);
+            foreach (var station in stations)
+            {
+                var data = GetMutableStationData(station);
+                SetFieldValue(data, "bTrigger", false);
+                SetFieldValue(data, "bSensor", false);
+                if (station.Kind == StationKind.WP)
+                {
+                    SetFieldValue(data, "bTrigger2", false);
+                    SetFieldValue(data, "bTrigger3", false);
+                    SetFieldValue(data, "bSensor2", false);
+                    SetFieldValue(data, "bBufferReady", false);
+                }
+                if (IsAoiStation(station))
+                {
+                    SetFieldValue(data, "bTriggerP", false);
+                    SetFieldValue(data, "bSensorP", false);
+                    SetFieldValue(data, "bEinlaufAOI", false);
+                    SetFieldValue(data, "bAOI_TestModeAktiv", false);
+                }
+                if (IsIvpStation(station))
+                {
+                    // Henry: Automatic scenario inputs must never leak into the next manual
+                    // IVP test after success or an early abort.
+                    SetFieldValue(data, "bTrigger2", false);
+                    SetFieldValue(data, "bSensor2", false);
+                    SetFieldValue(data, "bBufferReady", false);
+                    SetFieldValue(data, "bAPModeEin", false);
+                }
+                ApplyStationChanges(station, server);
+                ClearStationRfidReader(station);
+            }
+            WriteDiagnostics("F1 cleanup completed: simulator inputs and route RFID slots cleared");
+        }
+
+        // Henry: BOARD_REQUEST only proves that the telegram was sent. Wait until the simulated
+        // Göpel client has actually produced its Command-1 result before moving the carrier on.
+        private static async Task<bool> WaitForAoiResponseSentAsync(SimulationRuntime runtime,
+                                                                    string stationName,
+                                                                    int timeoutMs)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                var snapshot = runtime.AptoolCamera.GetSnapshots()
+                    .FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+                if (snapshot is not null &&
+                    snapshot.LastEvent.StartsWith("response ", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine(
+                        $"[{DateTime.Now:HH:mm:ss}] {stationName} -> F1 simulated Göpel result sent: {snapshot.LastEvent}");
+                    return true;
+                }
+
+                await Task.Delay(250);
+            }
+
+            return false;
+        }
+
+        // Henry: AOI is complete only after LS has consumed the result, cleared its release and
+        // returned ready without bFehler. This is deliberately stronger than "camera sent data".
+        private static async Task<bool> WaitForAoiCycleAcceptedAsync(StationNodes station,
+                                                                     int timeoutMs)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < until)
+            {
+                var data = GetStationNodeData(station);
+                if (!GetFieldValue(data, "bSensor", true) &&
+                    !GetFieldValue(data, "bFreigabe", true) &&
+                    GetFieldValue(data, "bBereit", false) &&
+                    !GetFieldValue(data, "bFehler", true))
+                {
+                    WriteDiagnostics($"F1 AOI cycle accepted station={station.Name} bSensor=False bFreigabe=False bBereit=True bFehler=False");
+                    return true;
+                }
+
+                await Task.Delay(250);
+            }
+
+            var finalData = GetStationNodeData(station);
+            WriteDiagnostics(
+                $"F1 AOI acceptance timeout station={station.Name} " +
+                $"bSensor={GetFieldValue(finalData, "bSensor", false)} " +
+                $"bFreigabe={GetFieldValue(finalData, "bFreigabe", false)} " +
+                $"bBereit={GetFieldValue(finalData, "bBereit", false)} " +
+                $"bFehler={GetFieldValue(finalData, "bFehler", false)}");
+            return false;
+        }
+
+        private static void AbortAutoCycle(string stationName, string reason)
+        {
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {stationName} -> F1 nominal cycle aborted: {reason}");
+            WriteDiagnostics($"F1 nominal cycle aborted station={stationName} reason={reason}");
+        }
+
+        // Henry: Resolve the entire physical route once at cycle start. The return TSB carries
+        // the same numeric suffix as the origin WPL, for example WPL4 -> TSBM4 (AP1).
+        private static bool TryResolveAutoCycleRoute(
             StationNodes wpStation,
             JanitzaNodeManager manager,
-            out StationNodes? tsStation,
-            out StationNodes? smStation,
-            out StationNodes? aoiStation,
+            out AutoCycleRoute? route,
             out string rejectReason)
         {
-            tsStation = null;
-            smStation = null;
-            aoiStation = null;
+            route = null;
             rejectReason = "";
 
             var branchPrefix = wpStation.Name.StartsWith("T1", StringComparison.OrdinalIgnoreCase) ? "T1" :
@@ -1265,24 +1973,56 @@ namespace TestServerJanitza
             var tsName = branchPrefix == "T1" ? "T1L1L_TSFM1" : "T2L1R_TSFM1";
             var smName = branchPrefix == "T1" ? "T1L0M_SMM1" : "T2L0M_SMM1";
             var aoiName = branchPrefix == "T1" ? "T1L0M_AOIM1" : "T2L0M_AOIM1";
+            var middleTsbName = branchPrefix == "T1" ? "T1L1M_TSBM1" : "T2L1M_TSBM1";
+            var ivpName = branchPrefix == "T1" ? "T1L1M_IVPM1" : "T2L1M_IVPM1";
+            var returnTsbName = wpStation.Name.Replace("_WPL", "_TSBM", StringComparison.OrdinalIgnoreCase);
 
-            if (!manager.Stations.TryGetValue(tsName, out tsStation))
+            if (!manager.Stations.TryGetValue(tsName, out var tsStation))
             {
                 rejectReason = $"TS station {tsName} not found";
                 return false;
             }
 
-            if (!manager.Stations.TryGetValue(smName, out smStation))
+            if (!manager.Stations.TryGetValue(smName, out var smStation))
             {
                 rejectReason = $"SM station {smName} not found";
                 return false;
             }
 
-            if (!manager.Stations.TryGetValue(aoiName, out aoiStation))
+            if (!manager.Stations.TryGetValue(aoiName, out var aoiStation))
             {
                 rejectReason = $"AOI station {aoiName} not found";
                 return false;
             }
+
+            if (!manager.Stations.TryGetValue(middleTsbName, out var middleTsbStation))
+            {
+                rejectReason = $"middle TSB station {middleTsbName} not found";
+                return false;
+            }
+
+            if (!manager.Stations.TryGetValue(ivpName, out var ivpStation))
+            {
+                rejectReason = $"IVP station {ivpName} not found";
+                return false;
+            }
+
+            if (!manager.Stations.TryGetValue(returnTsbName, out var returnTsbStation))
+            {
+                rejectReason = $"return TSB station {returnTsbName} not found";
+                return false;
+            }
+
+            route = new AutoCycleRoute
+            {
+                Wp = wpStation,
+                Tsf = tsStation,
+                Sm = smStation,
+                Aoi = aoiStation,
+                MiddleTsb = middleTsbStation,
+                Ivp = ivpStation,
+                ReturnTsb = returnTsbStation
+            };
 
             return true;
         }
@@ -1849,26 +2589,41 @@ namespace TestServerJanitza
             return 0;
         }
 
-        private static void HandleSmSerialSignal(StationNodes station, int signalValue, string signalLabel)
+        // Henry: MODIFIED 2026-08-25 - one reusable modern SM action for manual tests.
+        // It sends '+' and reports whether the LS returned the expected PRG_TAG frame.
+        private static async Task HandleSmModernCycleAsync(StationNodes station)
         {
             int transportIndex = GetTransportIndexForStation(station);
+            string details = "serial host not initialized";
 
-            if (SmSerial is null)
+            if (SmSerial is null || !SmSerial.TryBeginModernCycle(transportIndex, out details))
             {
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SM {signalLabel} rejected: serial host not initialized.");
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SEHO modern START rejected: {details}");
                 return;
             }
 
-            if (SmSerial.TrySendSignal(transportIndex, signalValue, out var serialMessage))
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SEHO modern START: {details}");
+            var result = await SmSerial.WaitForModernPayloadAsync(transportIndex, 20000);
+            WriteDiagnostics($"SM modern manual payload {station.Name} success={result.Success} details={result.Message}");
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SEHO modern payload {(result.Success ? "valid" : "failed")}: {result.Message}");
+        }
+
+        // Henry: ADDED 2026-08-06 — present direct SEHO test transitions in both the console and
+        // sim_diagnostics.log, making the physical RS232 exchange reusable as LS test evidence.
+        private static void HandleSehoRs232DirectTest(bool restart)
+        {
+            if (SehoRs232DirectTest is null)
             {
-                WriteDiagnostics($"SM serial signal {station.Name} transport={transportIndex} value={signalValue} details={serialMessage}");
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SM {signalLabel} sent via {serialMessage}");
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] SEHO RS232 direct test unavailable: configure <SehoRs232DirectTest> in Base.xml.");
+                WriteDiagnostics("SEHO RS232 direct test rejected: missing Base.xml configuration");
+                return;
             }
-            else
-            {
-                WriteDiagnostics($"SM serial signal failed {station.Name} transport={transportIndex} value={signalValue} details={serialMessage}");
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> SM {signalLabel} rejected: {serialMessage}");
-            }
+
+            bool accepted = restart
+                ? SehoRs232DirectTest.Restart(out string message)
+                : SehoRs232DirectTest.Start(out message);
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] SEHO RS232 direct test {(accepted ? "active" : "failed")}: {message}");
+            WriteDiagnostics($"SEHO RS232 direct test {(restart ? "restart" : "start")} accepted={accepted} details={message}");
         }
 
         private static void HandleStationAction(StationNodes station, char keyChar, OpcServer server)
@@ -1891,6 +2646,28 @@ namespace TestServerJanitza
                         ApplyStationChanges(station, server);
                         Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> TS arrival from last WP tag {LastReleasedWpTag} (source {LastReleasedWpSource}) -> bSensor=True, bTrigger=True");
                         _ = AutoResetNodeAsync(station, server, 1500, data => SetFieldValue(data, "bTrigger", false));
+                        break;
+                    }
+
+                    // Henry: A WP return is physically different from Start1/Start2. Reuse the
+                    // last carrier released by a WP and inject bSensor+bTrigger on the entry side,
+                    // so the Janitza return finalization can be tested without manual OPC edits.
+                    if (station.Kind == StationKind.WP)
+                    {
+                        if (!TryApplyLastReleasedTagToStationReader(station, out var wpReturnRejectReason))
+                        {
+                            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> WP return rejected: {wpReturnRejectReason}");
+                            break;
+                        }
+
+                        var wpReturnData = GetMutableStationData(station);
+                        SetFieldValue(wpReturnData, "bSensor", true);
+                        SetFieldValue(wpReturnData, "bTrigger", true);
+                        ApplyStationChanges(station, server);
+                        PrintWpState(station, $"return from tag {LastReleasedWpTag} -> bSensor=True, bTrigger=True");
+                        _ = AutoResetNodeAsync(station, server, 1500,
+                            data => SetFieldValue(data, "bTrigger", false),
+                            "WP return auto-reset -> bTrigger=False");
                         break;
                     }
 
@@ -1974,11 +2751,11 @@ namespace TestServerJanitza
                     break;
 
                 case '0':
+                    // Henry: Only the LS release bit proves that a WP cycle completed. A visible
+                    // direction or its acknowledgement alone must never cache the carrier for TS.
                     var wpReleaseCompleted =
                         station.Kind == StationKind.WP &&
-                        (GetFieldValue(GetStationNodeData(station), "bFreigabe2", false) ||
-                         GetLiveDirection(station) > 0 ||
-                         GetFieldValue(GetStationNodeData(station), "iRichtungOK", (ushort)0) > 0);
+                        GetFieldValue(GetStationNodeData(station), "bFreigabe2", false);
                     var resetData = GetMutableStationData(station);
                     SetFieldValue(resetData, "bSensor", false);
                     if (station.Kind == StationKind.WP)
@@ -1996,6 +2773,9 @@ namespace TestServerJanitza
                         SetFieldValue(resetData, "iRichtung", (ushort)0);
                         SetFieldValue(resetData, "iRichtung2", (ushort)0);
                         SetFieldValue(resetData, "iRichtungOK", (ushort)0);
+                        // Henry: Removing a WP carrier must clear the physical RFID simulation too.
+                        // Deleting only ActiveWpCycleTags left the same TAG readable at WP and TSF.
+                        ClearStationRfidReader(station);
                         WriteDiagnostics($"WP tag remove {station.Name} existing={ActiveWpCycleTags.GetValueOrDefault(station.Name, "<missing>")}");
                         ActiveWpCycleTags.Remove(station.Name);
                     }
@@ -2164,7 +2944,14 @@ namespace TestServerJanitza
                         break;
                     }
 
-                    HandleSmSerialSignal(station, keyChar == 'G' ? 1 : keyChar == 'K' ? 2 : 3, keyChar == 'G' ? "START" : keyChar == 'K' ? "OK" : "NOK");
+                    if (keyChar == 'G')
+                    {
+                        _ = HandleSmModernCycleAsync(station);
+                    }
+                    else
+                    {
+                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {station.Name} -> K/N unavailable: modern SEHO has no final RS232 2/3.");
+                    }
                     break;
 
                 default:
@@ -2251,11 +3038,26 @@ namespace TestServerJanitza
             Console.WriteLine();
             Console.WriteLine("Global keys:");
             Console.WriteLine("  [M] Toggle DeviceStatus.Mode RUN/STOP");
+            // Henry: ADDED 2026-08-06 — direct physical SEHO test is a global action because it
+            // must work without selecting or triggering an OPC/SPS station.
+            // Henry: MODIFIED 2026-08-18 — document the final 7+1+8 SEHO protocol; no legacy 2/3 reply is awaited.
+            Console.WriteLine("  [Ctrl+F1] Start direct SEHO RS232 test (wait '+' -> send STX+7-char SM_PRG+'-'+TagId+ETX)");
+            Console.WriteLine("  [Ctrl+R] Restart direct SEHO RS232 test from any state");
             Console.WriteLine("  [H] Refresh help/status");
             Console.WriteLine("  [Q] Quit");
             Console.WriteLine();
             Console.WriteLine($"WPT clients auto-connect to: {SimulationConfig.WptServerHost}:{SimulationConfig.WptServerPort}");
             Console.WriteLine($"Simulation Base.xml: {SimulationConfig.BaseXmlPath}");
+            // Henry: ADDED 2026-08-06 — print the exact direct test settings so the operator can
+            // verify COM, baudrate and program before connecting the real SEHO cable.
+            if (SimulationConfig.SehoRs232DirectTest is { } directTest)
+            {
+                Console.WriteLine($"Direct SEHO RS232 test: {directTest.PortName}@{directTest.BaudRate} DTR={directTest.DtrEnable} RTS={directTest.RtsEnable} program={directTest.Program} tag={directTest.TagId} programLength={directTest.ProgramFixedLength} startTimeout={directTest.StartTimeoutMs}ms");
+            }
+            else
+            {
+                Console.WriteLine("Direct SEHO RS232 test: not configured");
+            }
             Console.WriteLine($"Simulation profile: {SimulationConfig.Profile} (source: {SimulationConfig.ProfileSource}; override: --profile ap1..ap8|ap1-nocam..ap8-nocam|aoi1|aoi1-nocam|aoi2|aoi2-nocam|ivp1|ivp1-nocam|ivp2|ivp2-nocam or JANITZA_SIM_PROFILE)");
             Console.WriteLine($"Active profile target: {SimulationConfig.ActiveProfileTargetDescription}");
             Console.WriteLine($"WPT disabled stations: {FormatDisabledWptStations()} (Base.xml + JANITZA_WPT_DISABLED)");
@@ -2293,23 +3095,27 @@ namespace TestServerJanitza
 
             Console.WriteLine();
             Console.WriteLine("Station actions:");
-            Console.WriteLine("  [T] Simple/TS: trigger arrival. For TS, inject last released WP tag into RFID + set bSensor + pulse bTrigger");
+            // Henry: Document the deterministic WP return helper beside the existing station actions.
+            Console.WriteLine("  [T] WP/TS/Simple: inject last released WP tag and trigger arrival (WP return uses bSensor+bTrigger)");
             Console.WriteLine("  [F8] AOI only: set bEinlaufAOI=True");
             Console.WriteLine("  [F9] AOI only: set bTriggerP=True + bSensorP=True");
             Console.WriteLine("  [F10] AOI only: set bTriggerP=False");
             Console.WriteLine("  [ENTER/F11] AOI only: send one manual GÖPEL BOARD_REQUEST through APtool to LS");
             Console.WriteLine("  [F12] AOI only: cycle BOARD result NORMAL -> DELAYED -> INVALID_THEN_VALID -> SUPPRESS");
+            // Henry: Document the exact simulator sequence for the new Gopel-reset recovery path.
+            Console.WriteLine("  [Recovery] select SUPPRESS, send BOARD_REQUEST, select NORMAL, send BOARD_REQUEST again");
             Console.WriteLine("  [F2] AOI only: set bSensorP=False");
             Console.WriteLine("  [F3] AOI only: toggle bAOI_TestModeAktiv");
             Console.WriteLine("  [F4] IVP only: request exit with bSensor2=True + bTrigger2=True");
             Console.WriteLine("  [F5] IVP only: toggle bBufferReady (M_TSB waits while False)");
             Console.WriteLine("  [F6] IVP only: finish manual repair and send deferred GÖPEL Command 1");
             Console.WriteLine("  [F2/F3/F4/F6] WP/TS only: force iRichtungOK=1/2/3/4 for direction tests");
-            Console.WriteLine("  [F1] WP only: auto-run WP -> TS -> SM OK -> AOI OK, then stop before Rücklauf/TSB");
-            Console.WriteLine("  [F5] SM only: send START (serial 1)");
-            Console.WriteLine("  [F6] SM only: send OK (serial 2)");
-            Console.WriteLine("  [F7] SM only: send NOK (serial 3)");
-            Console.WriteLine("  [G/K/N] SM serial actions also exist, but can collide with station selectors");
+            // Henry: F1 now validates the complete nominal lifecycle including both return TS
+            // stations and the final bTrigger+bSensor flow at the original workplace.
+            Console.WriteLine("  [F7] WP only: select F1 scenario (AOI OK / IVP OK / IVP NOK / TestMode / AP-mode bypass)");
+            Console.WriteLine("  [F1] WP only: run the selected complete AP-to-AP or AOI-TestMode cycle");
+            Console.WriteLine("  [F5/G] SM only: send '+' and validate STX+programme+'-'+TagId+ETX");
+            Console.WriteLine("  [F6/F7/K/N] SM only: unavailable (modern SEHO has no final RS232 2/3)");
             Console.WriteLine("  [S] bSensor=True");
             Console.WriteLine("  [0] bSensor=False (WP/IVP also force bSensor2=False)");
             Console.WriteLine("  [X] WP only -> Start1: bTrigger2=True + bSensor2=True; PaVis must reset bTrigger2");

@@ -67,13 +67,10 @@
     -->
     <Part>TestSim</Part>
     <!--
-      Henry: Janitza WP serial-number birth in the Göpel V3 DMC-read program (command 1).
-      This dataset is returned by the simulator during the article/DMC read step so
-      PaVis can populate SNbase/SNno/SNlock/SNres from one coherent source.
+      Henry: DMC Lesen returns only BaseCode. The configured PCB dataset below is
+      returned by Bauteilprüfung and then populates SNno/SNlock/SNres in PaVis.
     -->
-    <!-- Henry: TestSim#1 defines six PCB positions. Return six coherent DMC,
-         lock and result entries so LS accepts the Göpel dataset instead of
-         rejecting four entries and falling back to locally generated serials. -->
+    <!-- Henry: TestSim#1 defines six PCB positions for the simulated Bauteilprüfung response. -->
     <DmcDataset BaseCode="TestSim"
                 Serials="656565465400001,656565465400002,656565465400003,656565465400004,656565465400005,656565465400006"
                 Locks="0,0,0,0,0,0"
@@ -195,14 +192,21 @@
   </AOI>
   <SMSerial>
     <!--
-      Optional serial outputs used to simulate SEHO machine replies for SM_Routine.
+      Henry: MODIFIED 2026-08-25 - final Janitza SEHO protocol for SM_Routine.
       Configure the partner COM ports of the PaVis SM ports here.
-      Signals sent by the simulator:
-        G => 1 (START)
-        K => 2 (OK)
-        N => 3 (NOK)
+      The simulator sends ASCII '+' and validates the LS response:
+        STX + programme + '-' + current TagId + ETX
+      No final RS232 2/3 reply is sent.
     -->
     <Transport Index="1" Port="COM16" Baud="9600" />
     <Transport Index="2" Port="COM18" Baud="9600" />
   </SMSerial>
+  <!-- Henry: ADDED 2026-08-26 - after the PRG_TAG frame is validated, ask TestServerSEHO to
+       create Date_Time_TagId.xml and raise Welle NewBDE. -->
+  <SehoBdeSimulation Active="true" Host="127.0.0.1" Port="2122" State="ok" TimeoutMs="5000" />
+  <!-- Henry: MODIFIED 2026-08-06 — keep the real-SEHO commissioning test open for 60 seconds,
+       because the confirmed raw 2B response arrived after the previous 30-second timeout. -->
+  <!-- Henry: MODIFIED 2026-08-18 — final SEHO Fluxer test: after raw '+' send exactly
+       STX + 7-character SM programme + '-' + 8-character TagId + ETX = 18 wire bytes; no RS232 2/3 follows. -->
+  <SehoRs232DirectTest Port="COM4" Baud="9600" Program="5222153" TagId="JLGZ0406" ProgramFixedLength="7" StartTimeoutMs="60000" ResultTimeoutMs="60000" Dtr="false" Rts="false" />
 </Simulation>

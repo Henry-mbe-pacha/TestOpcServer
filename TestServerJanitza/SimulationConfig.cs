@@ -73,6 +73,17 @@ namespace TestServerJanitza
         }
     }
 
+    // Henry: ADDED 2026-08-26 - TestServerJanitza owns RS232 and delegates BDE XML/NewBDE to
+    // TestServerSEHO through this small loopback-only control contract.
+    sealed class SehoBdeSimulationConfig
+    {
+        public bool Active { get; init; }
+        public string Host { get; init; } = "127.0.0.1";
+        public int Port { get; init; } = 2122;
+        public string State { get; init; } = "ok";
+        public int TimeoutMs { get; init; } = 5000;
+    }
+
     enum StationSimulationType
     {
         WP,
@@ -204,6 +215,14 @@ namespace TestServerJanitza
 
         public static IReadOnlyList<SmSerialPortConfig> SmSerialPorts { get; } =
             LoadSmSerialPorts();
+
+        public static SehoBdeSimulationConfig SehoBdeSimulation { get; } =
+            LoadSehoBdeSimulation();
+
+        // Henry: ADDED 2026-08-06 — direct PC-to-SEHO RS232 test configuration. This is kept
+        // separate from SMSerial because it emulates PaVis, whereas SMSerial emulates SEHO.
+        public static SehoRs232TestConfig? SehoRs232DirectTest { get; } =
+            LoadSehoRs232DirectTest();
 
         public static readonly IReadOnlyList<string> WpStations = WpStationNames;
 
@@ -819,6 +838,87 @@ namespace TestServerJanitza
             catch
             {
                 return Array.Empty<SmSerialPortConfig>();
+            }
+        }
+
+        private static SehoBdeSimulationConfig LoadSehoBdeSimulation()
+        {
+            // Henry: ADDED 2026-08-26 - safe defaults keep older Base.xml files operational;
+            // the complete nominal route requires Active=true explicitly.
+            try
+            {
+                var element = BaseXml.Value?.Root?.Element("SehoBdeSimulation");
+                if (element is null) return new SehoBdeSimulationConfig();
+                return new SehoBdeSimulationConfig
+                {
+                    Active = bool.TryParse((string?)element.Attribute("Active"), out var active) && active,
+                    Host = ((string?)element.Attribute("Host") ?? "127.0.0.1").Trim(),
+                    Port = int.TryParse((string?)element.Attribute("Port"), out var port) && port > 0 ? port : 2122,
+                    State = ((string?)element.Attribute("State") ?? "ok").Trim(),
+                    TimeoutMs = int.TryParse((string?)element.Attribute("TimeoutMs"), out var timeout) && timeout > 0 ? timeout : 5000
+                };
+            }
+            catch
+            {
+                return new SehoBdeSimulationConfig();
+            }
+        }
+
+        // Henry: ADDED 2026-08-06 — load the isolated real-SEHO test channel from Base.xml.
+        // It intentionally has no station/OPC dependency, so commissioning can run without SPS AUTO.
+        private static SehoRs232TestConfig? LoadSehoRs232DirectTest()
+        {
+            try
+            {
+                var element = BaseXml.Value?.Root?.Element("SehoRs232DirectTest");
+                if (element is null)
+                {
+                    return null;
+                }
+
+                string portName = ((string?)element.Attribute("Port") ?? "").Trim();
+                string program = ((string?)element.Attribute("Program") ?? "").Trim();
+                string tagId = ((string?)element.Attribute("TagId") ?? "").Trim();
+                if (string.IsNullOrWhiteSpace(portName) || string.IsNullOrWhiteSpace(program) || string.IsNullOrWhiteSpace(tagId))
+                {
+                    return null;
+                }
+
+                int baudRate = int.TryParse((string?)element.Attribute("Baud"), out int parsedBaud) && parsedBaud > 0
+                    ? parsedBaud
+                    : 9600;
+                int startTimeoutMs = int.TryParse((string?)element.Attribute("StartTimeoutMs"), out int parsedStartTimeout) && parsedStartTimeout > 0
+                    ? parsedStartTimeout
+                    : 30000;
+                int resultTimeoutMs = int.TryParse((string?)element.Attribute("ResultTimeoutMs"), out int parsedResultTimeout) && parsedResultTimeout > 0
+                    ? parsedResultTimeout
+                    : 30000;
+                // Henry: MODIFIED 2026-08-18 — fixed programme length is read from the direct-test
+                // section only, so the simulator can prove the final SEHO 7+1+8 payload.
+                int programFixedLength = int.TryParse((string?)element.Attribute("ProgramFixedLength"), out int parsedProgramLength) && parsedProgramLength > 0
+                    ? parsedProgramLength
+                    : 7;
+                // Henry: MODIFIED 2026-08-06 — default DTR/RTS to false because the working
+                // Hterm setup has both control lines disabled; Base.xml can still opt in explicitly.
+                bool dtrEnable = bool.TryParse((string?)element.Attribute("Dtr"), out bool parsedDtr) && parsedDtr;
+                bool rtsEnable = bool.TryParse((string?)element.Attribute("Rts"), out bool parsedRts) && parsedRts;
+
+                return new SehoRs232TestConfig
+                {
+                    PortName = portName,
+                    BaudRate = baudRate,
+                    Program = program,
+                    TagId = tagId,
+                    ProgramFixedLength = programFixedLength,
+                    StartTimeoutMs = startTimeoutMs,
+                    ResultTimeoutMs = resultTimeoutMs,
+                    DtrEnable = dtrEnable,
+                    RtsEnable = rtsEnable
+                };
+            }
+            catch
+            {
+                return null;
             }
         }
 

@@ -14,9 +14,17 @@ namespace TestServerJanitza
     enum AoiBoardResultScenario
     {
         Normal,
+        ForceOk,
+        ForceNok,
         DelayedPastTimeout,
         InvalidThenValid,
         Suppress
+    }
+
+    enum IvpRepairResultScenario
+    {
+        Ok,
+        Nok
     }
 
     sealed class AptoolCameraSnapshot
@@ -32,7 +40,7 @@ namespace TestServerJanitza
         public bool IvpRepairPending { get; init; }
     }
 
-    // Henry: IVP Command 4 only opens an existing GÖPEL Verify dataset. Keep the
+    // Henry: IVP Command 3 only opens an existing GÖPEL Verify dataset. Keep the
     // received carrier data until the operator explicitly simulates repair completion.
     sealed class PendingIvpRepair
     {
@@ -62,6 +70,8 @@ namespace TestServerJanitza
         // writes delayed the next heartbeat and produced false APtool CAM timeouts.
         private int aliveHeartbeatCount;
         private AoiBoardResultScenario boardResultScenario = AoiBoardResultScenario.Normal;
+        // Henry: Automatic end-to-end tests choose the IVP result independently from AOI.
+        private IvpRepairResultScenario ivpRepairResultScenario = IvpRepairResultScenario.Ok;
         private PendingIvpRepair? pendingIvpRepair;
         private readonly string traceLogPath;
 
@@ -144,9 +154,29 @@ namespace TestServerJanitza
             }
         }
 
-        // Henry: Provide a manual, station-specific BOARD_REQUEST for the first THT
-        // transport test. It does not alter the existing automatic AOI response logic.
-        public async Task<(bool Success, string Detail)> SendBoardRequestAsync(string requestId)
+        // Henry: The F1 end-to-end macro is a nominal production test. Reset only this AOI
+        // station to NORMAL so a previous manual F12 fault scenario cannot poison the run.
+        public void SetBoardResultScenario(AoiBoardResultScenario scenario)
+        {
+            lock (stateLock)
+            {
+                boardResultScenario = scenario;
+                lastEvent = $"board-result scenario={boardResultScenario}";
+            }
+        }
+
+        public void SetIvpRepairResultScenario(IvpRepairResultScenario scenario)
+        {
+            lock (stateLock)
+            {
+                ivpRepairResultScenario = scenario;
+                lastEvent = $"IVP repair-result scenario={scenario}";
+            }
+        }
+
+        // Henry: Send the final station-specific BOARD_REQUEST without REQUEST_ID.
+        // It remains manual so nominal and no-active-carrier cases are reproducible.
+        public async Task<(bool Success, string Detail)> SendBoardRequestAsync()
         {
             TcpClient? activeClient;
             lock (stateLock)
@@ -159,12 +189,12 @@ namespace TestServerJanitza
                 return (false, "camera connection is not active");
             }
 
-            string message = $"#;{config.StationName};0;BOARD_REQUEST;{requestId};#";
+            string message = $"#;{config.StationName};0;BOARD_REQUEST;#";
             try
             {
                 await WriteMessageAsync(activeClient.GetStream(), message, lifetimeCts.Token).ConfigureAwait(false);
                 TryWriteTrace($"sent-board-request {message}");
-                SetEvent($"board-request {requestId}");
+                SetEvent("board-request");
                 return (true, message);
             }
             catch (Exception ex)
@@ -175,7 +205,7 @@ namespace TestServerJanitza
         }
 
         // Henry: Simulate the manual GÖPEL repair confirmation separately from
-        // Command 4. Production sends Command 1 only after the repairer confirms the work.
+        // Command 3. Production sends Command 1 only after the repairer confirms the work.
         public async Task<(bool Success, string Detail)> CompleteIvpRepairAsync()
         {
             TcpClient? activeClient;
@@ -188,7 +218,7 @@ namespace TestServerJanitza
 
             if (pendingRepair is null)
             {
-                return (false, "no pending IVP Command 4 dataset");
+                return (false, "no pending IVP Command 3 dataset");
             }
 
             if (activeClient is null || !activeClient.Connected)
@@ -369,27 +399,31 @@ namespace TestServerJanitza
                 checkType = parts.Length > 4 ? parts[4].Trim() : "1";
             }
 
-            // Henry: Command 8 is the LS response to a BOARD_REQUEST. Its REQUEST_ID
-            // shifts BaseCode and all three arrays by one field; Göpel's result returns
-            // through the normal V3 layout with command 1 and no REQUEST_ID.
+            // Henry: Command 9 is terminal for this simulated request. Göpel records
+            // the LS error but must not fabricate an inspection result in response.
+            if (checkType.Equals("9", StringComparison.OrdinalIgnoreCase))
+            {
+                string expectedError = "NO_ACTIVE_BOARD_DATA";
+                bool validError = program.Equals(expectedError, StringComparison.OrdinalIgnoreCase);
+                SetEvent(validError ? "board-no-active-data" : $"unexpected-command-9 program={program}");
+                TryWriteTrace($"received-board-error valid={validError} message={rawMessage}");
+                return;
+            }
+
+            // Henry: Command 8 now uses the normal V3/V5 positions. Göpel returns
+            // the inspection through the same layout with Command 1.
             bool isBoardDataResponse = checkType.Equals("8", StringComparison.OrdinalIgnoreCase);
-            int baseCodeIndex = isBoardDataResponse ? 6 : 5;
+            int baseCodeIndex = 5;
             AoiBoardResultScenario activeBoardScenario;
+            IvpRepairResultScenario activeIvpRepairScenario;
             lock (stateLock)
             {
                 activeBoardScenario = boardResultScenario;
+                activeIvpRepairScenario = ivpRepairResultScenario;
             }
             if (isBoardDataResponse)
             {
-                string requestId = parts.Length > 5 ? parts[5].Trim() : string.Empty;
-                if (string.IsNullOrWhiteSpace(requestId))
-                {
-                    SetEvent("ignored command 8 without REQUEST_ID");
-                    TryWriteTrace($"ignored command 8 without REQUEST_ID: {rawMessage}");
-                    return;
-                }
-
-                TryWriteTrace($"received-board-data request-id={requestId}");
+                TryWriteTrace("received-board-data v3-layout");
             }
 
             // Henry: Göpel V3 uses command 1 for every MLA step, so the simulator must identify
@@ -414,15 +448,25 @@ namespace TestServerJanitza
             string lockArray;
             string resultArray;
 
-            if (isDmcReadRequest && SimulationConfig.DefaultDmcDataset.IsConfigured)
+            // Henry: MODIFIED 2026-08-27 - a THT Command-8 response belongs to the
+            // carrier currently supplied by LS. Echo its BaseCode, serials and locks;
+            // DefaultDmcDataset is an MLA source and must never replace AOI TestMode data.
+            if (isBoardDataResponse)
             {
-                // Henry: Janitza wants the serial dataset to be born at the DMC-read program.
-                // In V3 this program also uses command 1, so use the detected business step here.
+                baseCode = ExtractBaseCode(parts, baseCodeIndex);
+                serialArray = BuildResponseSerialArray(parts, baseCodeIndex, part);
+                lockArray = BuildResponseLockArray(parts, baseCodeIndex, serialArray);
+                resultArray = BuildResponseResultArray(parts, serialArray, isSuccess);
+            }
+            else if (isDmcReadRequest && SimulationConfig.DefaultDmcDataset.IsConfigured)
+            {
+                // Henry: production Göpel DMC Lesen identifies only BaseCode. Keep one
+                // placeholder value in the remaining V3 fields; real PCB data follows later.
                 var dataset = SimulationConfig.DefaultDmcDataset;
                 baseCode = dataset.BaseCode;
-                serialArray = dataset.SerialArray;
-                lockArray = dataset.BuildLockArray();
-                resultArray = dataset.BuildResultArray(isSuccess);
+                serialArray = dataset.BaseCode;
+                lockArray = "0";
+                resultArray = isSuccess ? "1" : "0";
             }
             else if (isDownholderRequest)
             {
@@ -436,19 +480,47 @@ namespace TestServerJanitza
             else
             {
                 baseCode = ExtractBaseCode(parts, baseCodeIndex);
-                serialArray = BuildResponseSerialArray(parts, baseCodeIndex, part);
-                lockArray = BuildResponseLockArray(parts, baseCodeIndex, serialArray);
-                resultArray = BuildResponseResultArray(parts, serialArray, isSuccess);
+                if (SimulationConfig.DefaultDmcDataset.IsConfigured)
+                {
+                    // Henry: Bauteilprüfung is the first authoritative PCB dataset even
+                    // though its request intentionally contains empty PCB arrays.
+                    var dataset = SimulationConfig.DefaultDmcDataset;
+                    serialArray = dataset.SerialArray;
+                    lockArray = dataset.BuildLockArray();
+                    resultArray = dataset.BuildResultArray(isSuccess);
+                }
+                else
+                {
+                    serialArray = BuildResponseSerialArray(parts, baseCodeIndex, part);
+                    lockArray = BuildResponseLockArray(parts, baseCodeIndex, serialArray);
+                    resultArray = BuildResponseResultArray(parts, serialArray, isSuccess);
+                }
             }
 
+            if (isBoardDataResponse && activeBoardScenario == AoiBoardResultScenario.ForceOk)
+            {
+                // Henry: Keep the automatic AOI-OK cycle deterministic regardless of the
+                // manual result arrays currently configured in the simulator Base.xml.
+                resultArray = BuildUniformResultArray(serialArray, "1");
+            }
+            else if (isBoardDataResponse && activeBoardScenario == AoiBoardResultScenario.ForceNok)
+            {
+                // Henry: One failed first PCB is enough to produce a realistic global AOI NOK.
+                resultArray = BuildFirstNokResultArray(serialArray);
+            }
+
+            // Henry: Nils Fabian confirmed on 2026-08-05 that GÖPEL V5 uses
+            // Command 3, not Command 4, to display the existing dataset in Verify.
             bool isIvpVerifyRequest =
                 config.StationName.Contains("_IVPM", StringComparison.OrdinalIgnoreCase) &&
-                checkType.Equals("4", StringComparison.OrdinalIgnoreCase);
+                checkType.Equals("3", StringComparison.OrdinalIgnoreCase);
             if (isIvpVerifyRequest)
             {
                 // Henry: A repaired IVP result contains one positive result per serial.
-                // Do not answer Command 4 here; F6 represents the worker confirmation.
-                string repairedResults = BuildUniformResultArray(serialArray, "1");
+                // Do not answer Command 3 here; F6 represents the worker confirmation.
+                string repairedResults = activeIvpRepairScenario == IvpRepairResultScenario.Ok
+                    ? BuildUniformResultArray(serialArray, "1")
+                    : BuildFirstNokResultArray(serialArray);
                 string command1Response =
                     $"#;{cameraName};{userId};PRG={program};1;BaseCode={baseCode};{serialArray};{lockArray};{repairedResults};#";
                 lock (stateLock)
@@ -461,7 +533,7 @@ namespace TestServerJanitza
                     };
                     lastEvent = $"IVP repair pending program={program} base={baseCode}";
                 }
-                TryWriteTrace($"stored-ivp-command4 request={rawMessage} pending-response={command1Response}");
+                TryWriteTrace($"stored-ivp-command3 request={rawMessage} pending-response={command1Response}");
                 return;
             }
             // Henry: emit the Göpel V3 response format because this is the contract confirmed for
@@ -507,11 +579,22 @@ namespace TestServerJanitza
         private static string BuildUniformResultArray(string serialArray, string value)
         {
             // Henry: Keep the final simulated IVP result count aligned with the
-            // serial count received in Command 4 so LS can validate the dataset.
+            // serial count received in Command 3 so LS can validate the dataset.
             int serialCount = serialArray
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Length;
             return string.Join(",", Enumerable.Repeat(value, Math.Max(serialCount, 1)));
+        }
+
+        private static string BuildFirstNokResultArray(string serialArray)
+        {
+            // Henry: Preserve the exact serial count and fail only the first physical PCB.
+            int serialCount = serialArray
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Length;
+            serialCount = Math.Max(serialCount, 1);
+            return string.Join(",", Enumerable.Range(0, serialCount)
+                .Select(index => index == 0 ? "0" : "1"));
         }
 
         private static string ExtractBaseCode(string[] parts, int baseCodeIndex)
@@ -674,11 +757,15 @@ namespace TestServerJanitza
                 return (separator >= 0 ? token.Substring(separator + 1) : token).Trim();
             }
 
-            // The V3 DMC request is the only MLA request sent with an empty 0/0/0/0 dataset.
-            return PayloadValue(parts[baseIndex]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(parts[baseIndex + 1]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(parts[baseIndex + 2]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(parts[baseIndex + 3]).Equals("0", StringComparison.OrdinalIgnoreCase);
+            // Henry: real V3 DMC requests use BaseCode= followed by three empty fields;
+            // retain 0/0/0/0 compatibility for older local test binaries.
+            static bool IsEmptyOrZero(string value)
+                => string.IsNullOrWhiteSpace(value) || value.Equals("0", StringComparison.OrdinalIgnoreCase);
+
+            return IsEmptyOrZero(PayloadValue(parts[baseIndex]))
+                && IsEmptyOrZero(PayloadValue(parts[baseIndex + 1]))
+                && IsEmptyOrZero(PayloadValue(parts[baseIndex + 2]))
+                && IsEmptyOrZero(PayloadValue(parts[baseIndex + 3]));
         }
 
         private static bool IsDownholderRequest(string program, string checkType)
@@ -838,13 +925,13 @@ namespace TestServerJanitza
             client?.ClearStart2Ready();
         }
 
-        // Henry: Route a manual BOARD_REQUEST only to the selected AOI simulator.
-        public async Task<(bool Success, string Detail)> SendBoardRequestAsync(string stationName, string requestId)
+        // Henry: Route the final BOARD_REQUEST without REQUEST_ID only to the selected AOI simulator.
+        public async Task<(bool Success, string Detail)> SendBoardRequestAsync(string stationName)
         {
             var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
             return client is null
                 ? (false, $"no APtool camera simulator configured for {stationName}")
-                : await client.SendBoardRequestAsync(requestId).ConfigureAwait(false);
+                : await client.SendBoardRequestAsync().ConfigureAwait(false);
         }
 
         // Henry: Route the manual IVP repair completion only to the selected station.
@@ -861,6 +948,34 @@ namespace TestServerJanitza
         {
             var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
             return client?.CycleBoardResultScenario() ?? AoiBoardResultScenario.Normal;
+        }
+
+        // Henry: Keep nominal scenario selection station-specific; AOI1 automation must not
+        // alter a parallel manual fault test running on AOI2.
+        public bool SetBoardResultScenario(string stationName, AoiBoardResultScenario scenario)
+        {
+            var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+            if (client is null)
+            {
+                return false;
+            }
+
+            client.SetBoardResultScenario(scenario);
+            return true;
+        }
+
+        public bool SetIvpRepairResultScenario(string stationName, IvpRepairResultScenario scenario)
+        {
+            // Henry: IVP1 and IVP2 keep separate test outcomes so parallel station tests
+            // cannot overwrite each other's pending manual repair response.
+            var client = clients.FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
+            if (client is null)
+            {
+                return false;
+            }
+
+            client.SetIvpRepairResultScenario(scenario);
+            return true;
         }
 
         public void Start()

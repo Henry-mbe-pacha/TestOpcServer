@@ -287,13 +287,13 @@ namespace TestServerJanitza
                 || program.Contains("DOWNHOLDER", StringComparison.OrdinalIgnoreCase);
             if (isDmcReadRequest && SimulationConfig.DefaultDmcDataset.IsConfigured)
             {
-                // Henry: mirror the APtool camera simulator so direct WPT tests receive the same
-                // configurable SN dataset from the V3 DMC-read step.
+                // Henry: mirror production Göpel: DMC Lesen returns BaseCode and one
+                // placeholder result, not the later PCB dataset.
                 var dataset = SimulationConfig.DefaultDmcDataset;
                 baseCode = dataset.BaseCode;
-                serialArray = dataset.SerialArray;
-                lockArray = dataset.BuildLockArray();
-                resultArray = dataset.BuildResultArray(true);
+                serialArray = dataset.BaseCode;
+                lockArray = "0";
+                resultArray = "1";
             }
             else if (isDownholderRequest)
             {
@@ -302,6 +302,16 @@ namespace TestServerJanitza
                 serialArray = string.Empty;
                 lockArray = string.Empty;
                 resultArray = "1";
+            }
+            else if (SimulationConfig.DefaultDmcDataset.IsConfigured)
+            {
+                // Henry: direct WPT Bauteilprüfung receives empty arrays but returns
+                // the complete configured PCB dataset, identical to the APtool camera path.
+                var dataset = SimulationConfig.DefaultDmcDataset;
+                baseCode = ExtractBaseCode(requestMessage);
+                serialArray = dataset.SerialArray;
+                lockArray = dataset.BuildLockArray();
+                resultArray = dataset.BuildResultArray(true);
             }
 
             string response = $"0;1;#;{Name};0;PRG={program};{checkType};BaseCode={baseCode};{serialArray};{lockArray};{resultArray};#";
@@ -371,7 +381,8 @@ namespace TestServerJanitza
 
         private static bool IsDmcReadRequest(string requestMessage, string program, string checkType)
         {
-            // Henry: keep old V10 test messages valid, but classify V3 DMC by program or 0/0/0/0 payload.
+            // Henry: keep old V10 test messages valid, but classify V3 DMC by program
+            // or by the confirmed BaseCode=;;;; empty payload.
             if (checkType.Equals("5", StringComparison.OrdinalIgnoreCase)
                 || program.Contains("DMC", StringComparison.OrdinalIgnoreCase))
             {
@@ -393,10 +404,13 @@ namespace TestServerJanitza
                 return (separator >= 0 ? token.Substring(separator + 1) : token).Trim();
             }
 
-            return PayloadValue(fields[baseIndex]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(fields[baseIndex + 1]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(fields[baseIndex + 2]).Equals("0", StringComparison.OrdinalIgnoreCase)
-                && PayloadValue(fields[baseIndex + 3]).Equals("0", StringComparison.OrdinalIgnoreCase);
+            static bool IsEmptyOrZero(string value)
+                => string.IsNullOrWhiteSpace(value) || value.Equals("0", StringComparison.OrdinalIgnoreCase);
+
+            return IsEmptyOrZero(PayloadValue(fields[baseIndex]))
+                && IsEmptyOrZero(PayloadValue(fields[baseIndex + 1]))
+                && IsEmptyOrZero(PayloadValue(fields[baseIndex + 2]))
+                && IsEmptyOrZero(PayloadValue(fields[baseIndex + 3]));
         }
 
         private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
