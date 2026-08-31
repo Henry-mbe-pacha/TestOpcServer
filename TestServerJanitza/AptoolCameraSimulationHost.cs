@@ -73,6 +73,10 @@ namespace TestServerJanitza
         // Henry: Automatic end-to-end tests choose the IVP result independently from AOI.
         private IvpRepairResultScenario ivpRepairResultScenario = IvpRepairResultScenario.Ok;
         private PendingIvpRepair? pendingIvpRepair;
+        // Henry: Retain one allocated PCB dataset for DMC retries and the following
+        // Bauteilprüfung response, then allocate a fresh set for the next panel.
+        private DmcDatasetConfig? activeDmcDataset;
+        private bool activeDmcDatasetConsumed;
         private readonly string traceLogPath;
 
         public AptoolCameraClientSimulator(AptoolCameraStationConfig config)
@@ -462,7 +466,7 @@ namespace TestServerJanitza
             {
                 // Henry: production Göpel DMC Lesen identifies only BaseCode. Keep one
                 // placeholder value in the remaining V3 fields; real PCB data follows later.
-                var dataset = SimulationConfig.DefaultDmcDataset;
+                var dataset = GetDatasetForDmcRead();
                 baseCode = dataset.BaseCode;
                 serialArray = dataset.BaseCode;
                 lockArray = "0";
@@ -484,10 +488,11 @@ namespace TestServerJanitza
                 {
                     // Henry: Bauteilprüfung is the first authoritative PCB dataset even
                     // though its request intentionally contains empty PCB arrays.
-                    var dataset = SimulationConfig.DefaultDmcDataset;
+                    var dataset = GetDatasetForPartInspection();
                     serialArray = dataset.SerialArray;
                     lockArray = dataset.BuildLockArray();
                     resultArray = dataset.BuildResultArray(isSuccess);
+                    activeDmcDatasetConsumed = true;
                 }
                 else
                 {
@@ -575,6 +580,20 @@ namespace TestServerJanitza
 
             SetEvent($"response {program} type={responseCheckType} -> {part} ({(isSuccess ? "OK" : "FAIL")})");
         }
+
+        private DmcDatasetConfig GetDatasetForDmcRead()
+        {
+            if (activeDmcDataset is null || activeDmcDatasetConsumed)
+            {
+                activeDmcDataset = SimulationConfig.AllocateDmcDataset();
+                activeDmcDatasetConsumed = false;
+            }
+
+            return activeDmcDataset;
+        }
+
+        private DmcDatasetConfig GetDatasetForPartInspection()
+            => activeDmcDataset ??= SimulationConfig.AllocateDmcDataset();
 
         private static string BuildUniformResultArray(string serialArray, string value)
         {

@@ -70,11 +70,16 @@
       Henry: DMC Lesen returns only BaseCode. The configured PCB dataset below is
       returned by Bauteilprüfung and then populates SNno/SNlock/SNres in PaVis.
     -->
-    <!-- Henry: TestSim#1 defines six PCB positions for the simulated Bauteilprüfung response. -->
+    <!-- Henry: TestSim defines six PCB positions. Their SNno values are allocated uniquely at runtime. -->
     <DmcDataset BaseCode="TestSim"
-                Serials="656565465400001,656565465400002,656565465400003,656565465400004,656565465400005,656565465400006"
+                SerialCount="6"
                 Locks="0,0,0,0,0,0"
                 Results="1,1,1,1,1,1" />
+    <!-- Henry: Persist the next simulated product SNno so Cockpit data remains unique across TestServer restarts. -->
+    <SerialSequence Enabled="true"
+                    InitialValue="1"
+                    Width="8"
+                    PersistPath="Logs\SimulationState\snno-sequence.txt" />
   </LateJob>
   <StationModes>
     <!-- Henry: Phase 2 station matrix. -->

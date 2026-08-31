@@ -56,6 +56,10 @@ namespace TestServerJanitza
         private bool connected;
         private bool initRequested;
         private bool jobRequested;
+        // Henry: Keep one allocated PCB dataset from DMC Lesen through Bauteilprüfung.
+        // A retry must return the same SNno values, while the next DMC starts a new panel.
+        private DmcDatasetConfig? activeDmcDataset;
+        private bool activeDmcDatasetConsumed;
 
         public string Name { get; }
 
@@ -289,7 +293,7 @@ namespace TestServerJanitza
             {
                 // Henry: mirror production Göpel: DMC Lesen returns BaseCode and one
                 // placeholder result, not the later PCB dataset.
-                var dataset = SimulationConfig.DefaultDmcDataset;
+                var dataset = GetDatasetForDmcRead();
                 baseCode = dataset.BaseCode;
                 serialArray = dataset.BaseCode;
                 lockArray = "0";
@@ -307,17 +311,32 @@ namespace TestServerJanitza
             {
                 // Henry: direct WPT Bauteilprüfung receives empty arrays but returns
                 // the complete configured PCB dataset, identical to the APtool camera path.
-                var dataset = SimulationConfig.DefaultDmcDataset;
+                var dataset = GetDatasetForPartInspection();
                 baseCode = ExtractBaseCode(requestMessage);
                 serialArray = dataset.SerialArray;
                 lockArray = dataset.BuildLockArray();
                 resultArray = dataset.BuildResultArray(true);
+                activeDmcDatasetConsumed = true;
             }
 
             string response = $"0;1;#;{Name};0;PRG={program};{checkType};BaseCode={baseCode};{serialArray};{lockArray};{resultArray};#";
             await SendAsync(stream, WptCommand.GetCam, response, cancellationToken).ConfigureAwait(false);
             SetEvent($"cam-result {baseCode}");
         }
+
+        private DmcDatasetConfig GetDatasetForDmcRead()
+        {
+            if (activeDmcDataset is null || activeDmcDatasetConsumed)
+            {
+                activeDmcDataset = SimulationConfig.AllocateDmcDataset();
+                activeDmcDatasetConsumed = false;
+            }
+
+            return activeDmcDataset;
+        }
+
+        private DmcDatasetConfig GetDatasetForPartInspection()
+            => activeDmcDataset ??= SimulationConfig.AllocateDmcDataset();
 
         private async Task SendAsync(NetworkStream stream, WptCommand command, string message, CancellationToken cancellationToken)
         {

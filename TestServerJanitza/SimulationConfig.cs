@@ -39,13 +39,13 @@ namespace TestServerJanitza
     {
         public string BaseCode { get; init; } = "";
         public string[] Serials { get; init; } = Array.Empty<string>();
+        public int SerialCount { get; init; }
         public string[] Locks { get; init; } = Array.Empty<string>();
         public string[] Results { get; init; } = Array.Empty<string>();
 
         public bool IsConfigured =>
             !string.IsNullOrWhiteSpace(BaseCode) &&
-            Serials.Length > 0 &&
-            Serials.All(value => !string.IsNullOrWhiteSpace(value));
+            SerialCount > 0;
 
         public string SerialArray
             => string.Join(",", Serials);
@@ -56,21 +56,41 @@ namespace TestServerJanitza
         public string BuildResultArray(bool isSuccess)
             => BuildArray(Results, isSuccess ? "1" : "0");
 
+        // Henry: Allocate a new six-PCB simulation dataset without changing its configured
+        // BaseCode, lock states or default results.
+        public DmcDatasetConfig WithSerials(string[] serials)
+            => new()
+            {
+                BaseCode = BaseCode,
+                Serials = serials,
+                SerialCount = serials.Length,
+                Locks = Locks,
+                Results = Results
+            };
+
         private string BuildArray(string[] configuredValues, string fallbackValue)
         {
-            if (Serials.Length <= 0)
+            if (SerialCount <= 0)
             {
                 return fallbackValue;
             }
 
-            if (configuredValues.Length == Serials.Length &&
+            if (configuredValues.Length == SerialCount &&
                 configuredValues.All(value => !string.IsNullOrWhiteSpace(value)))
             {
                 return string.Join(",", configuredValues);
             }
 
-            return string.Join(",", Enumerable.Repeat(fallbackValue, Serials.Length));
+            return string.Join(",", Enumerable.Repeat(fallbackValue, SerialCount));
         }
+    }
+
+    sealed class SerialSequenceConfig
+    {
+        public bool Enabled { get; init; }
+        public long InitialValue { get; init; } = 1;
+        public int Width { get; init; } = 8;
+        public string PersistPath { get; init; } = "";
     }
 
     // Henry: ADDED 2026-08-26 - TestServerJanitza owns RS232 and delegates BDE XML/NewBDE to
@@ -190,6 +210,23 @@ namespace TestServerJanitza
 
         public static DmcDatasetConfig DefaultDmcDataset { get; } =
             LoadDefaultDmcDataset();
+
+        public static SerialSequenceConfig SerialSequence { get; } = LoadSerialSequence();
+        private static readonly Lazy<SimulatedSerialAllocator> SerialAllocator =
+            new(() => new SimulatedSerialAllocator(SerialSequence));
+
+        // Henry: Every station asks this one allocator for new product SNno values so two
+        // simultaneous simulated cycles can never reuse a Cockpit product identity.
+        public static DmcDatasetConfig AllocateDmcDataset()
+        {
+            DmcDatasetConfig configured = DefaultDmcDataset;
+            if (!configured.IsConfigured || !SerialSequence.Enabled)
+            {
+                return configured;
+            }
+
+            return configured.WithSerials(SerialAllocator.Value.Allocate(configured.SerialCount));
+        }
 
         public static IReadOnlyDictionary<string, StationModeConfig> StationModes { get; } =
             LoadStationModes();
@@ -786,6 +823,7 @@ namespace TestServerJanitza
                 }
 
                 string[] serials = ParseCsvAttribute((string?)element.Attribute("Serials"));
+                int serialCount = ParsePositiveInteger((string?)element.Attribute("SerialCount"), serials.Length);
                 string baseCode = ((string?)element.Attribute("BaseCode") ?? "").Trim();
                 if (string.IsNullOrWhiteSpace(baseCode) && serials.Length > 0)
                 {
@@ -798,6 +836,7 @@ namespace TestServerJanitza
                 {
                     BaseCode = baseCode,
                     Serials = serials,
+                    SerialCount = serialCount,
                     Locks = ParseCsvAttribute((string?)element.Attribute("Locks")),
                     Results = ParseCsvAttribute((string?)element.Attribute("Results"))
                 };
@@ -805,6 +844,36 @@ namespace TestServerJanitza
             catch
             {
                 return new DmcDatasetConfig();
+            }
+        }
+
+        private static SerialSequenceConfig LoadSerialSequence()
+        {
+            try
+            {
+                XElement? element = BaseXml.Value?.Root?.Element("LateJob")?.Element("SerialSequence");
+                if (element is null)
+                {
+                    return new SerialSequenceConfig();
+                }
+
+                string configuredPath = ((string?)element.Attribute("PersistPath") ?? "").Trim();
+                string resolvedPath = string.IsNullOrWhiteSpace(configuredPath)
+                    ? Path.Combine(AppContext.BaseDirectory, "Logs", "SimulationState", "snno-sequence.txt")
+                    : (Path.IsPathRooted(configuredPath)
+                        ? configuredPath
+                        : Path.Combine(AppContext.BaseDirectory, configuredPath));
+                return new SerialSequenceConfig
+                {
+                    Enabled = ParseBoolean((string?)element.Attribute("Enabled"), false),
+                    InitialValue = ParsePositiveLong((string?)element.Attribute("InitialValue"), 1),
+                    Width = ParsePositiveInteger((string?)element.Attribute("Width"), 8),
+                    PersistPath = resolvedPath
+                };
+            }
+            catch
+            {
+                return new SerialSequenceConfig();
             }
         }
 
@@ -820,6 +889,22 @@ namespace TestServerJanitza
                 .Where(item => !string.IsNullOrWhiteSpace(item))
                 .ToArray();
         }
+
+        private static bool ParseBoolean(string? value, bool fallback)
+        {
+            if (bool.TryParse(value, out bool parsed)) return parsed;
+            return string.Equals(value, "1", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(value, "on", StringComparison.OrdinalIgnoreCase)
+                ? true
+                : fallback;
+        }
+
+        private static int ParsePositiveInteger(string? value, int fallback)
+            => int.TryParse(value, out int parsed) && parsed > 0 ? parsed : fallback;
+
+        private static long ParsePositiveLong(string? value, long fallback)
+            => long.TryParse(value, out long parsed) && parsed > 0 ? parsed : fallback;
 
         private static IReadOnlyList<SmSerialPortConfig> LoadSmSerialPorts()
         {
