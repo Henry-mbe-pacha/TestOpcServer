@@ -66,3 +66,9 @@ $RECYCLE.BIN/
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# Henry: Local OPC UA certificates and publish profiles contain machine-specific/private data.
+# Keep simulator source reproducible without committing credentials or local output paths.
+CertificateStores/
+TestServerJanitza/CertificateStores/
+TestServerJanitza/Properties/PublishProfiles/

@@ -93,6 +93,50 @@ namespace TestServerJanitza
         public string PersistPath { get; init; } = "";
     }
 
+    // Henry: ADDED 2026-09-01 — explicit route configuration prevents the production simulator
+    // from guessing a physical Janitza topology from station names.
+    sealed class ProductionSimulationRouteConfig
+    {
+        public string Name { get; init; } = "";
+        public bool Enabled { get; init; }
+        public string Wp { get; init; } = "";
+        public string Tsf { get; init; } = "";
+        public string Sm { get; init; } = "";
+        public string Aoi { get; init; } = "";
+        public string MiddleTsb { get; init; } = "";
+        public string Ivp { get; init; } = "";
+        public string ReturnTsb { get; init; } = "";
+    }
+
+    // Henry: ADDED 2026-09-01 — scenario weights are configuration, not code, so a test run
+    // can be reproducible with RandomSeed and adjusted without rebuilding the TestServer.
+    sealed class ProductionSimulationScenarioConfig
+    {
+        public string Name { get; init; } = "";
+        public int Weight { get; init; }
+    }
+
+    sealed class ProductionSimulationConfig
+    {
+        public bool Enabled { get; init; }
+        public int StartDelaySeconds { get; init; } = 10;
+        public int InterCycleDelayMinSeconds { get; init; } = 5;
+        public int InterCycleDelayMaxSeconds { get; init; } = 15;
+        public int? RandomSeed { get; init; }
+        public IReadOnlyList<ProductionSimulationRouteConfig> Routes { get; init; } = Array.Empty<ProductionSimulationRouteConfig>();
+        public IReadOnlyList<ProductionSimulationScenarioConfig> Scenarios { get; init; } = Array.Empty<ProductionSimulationScenarioConfig>();
+    }
+
+    // Henry: ADDED 2026-09-01 — settings for the controlled Feierabend counter test. It is
+    // independent from production simulation and disabled by default.
+    sealed class FeierabendSimulationConfig
+    {
+        public bool Active { get; init; }
+        public int InitialWelleFrames { get; init; } = 2;
+        public int InitialFluxerFrames { get; init; } = 3;
+        public int StepDelayMs { get; init; } = 2000;
+    }
+
     // Henry: ADDED 2026-08-26 - TestServerJanitza owns RS232 and delegates BDE XML/NewBDE to
     // TestServerSEHO through this small loopback-only control contract.
     sealed class SehoBdeSimulationConfig
@@ -212,6 +256,8 @@ namespace TestServerJanitza
             LoadDefaultDmcDataset();
 
         public static SerialSequenceConfig SerialSequence { get; } = LoadSerialSequence();
+        public static ProductionSimulationConfig ProductionSimulation { get; } = LoadProductionSimulation();
+        public static FeierabendSimulationConfig FeierabendSimulation { get; } = LoadFeierabendSimulation();
         private static readonly Lazy<SimulatedSerialAllocator> SerialAllocator =
             new(() => new SimulatedSerialAllocator(SerialSequence));
 
@@ -874,6 +920,79 @@ namespace TestServerJanitza
             catch
             {
                 return new SerialSequenceConfig();
+            }
+        }
+
+        // Henry: ADDED 2026-09-01 — leave the feature OFF when the element is missing or
+        // malformed. An old Base.xml must never begin injecting production frames unexpectedly.
+        private static ProductionSimulationConfig LoadProductionSimulation()
+        {
+            try
+            {
+                XElement? element = BaseXml.Value?.Root?.Element("ProductionSimulation");
+                if (element is null) return new ProductionSimulationConfig();
+
+                var routes = element.Element("Routes")?.Elements("Route")
+                    .Select(route => new ProductionSimulationRouteConfig
+                    {
+                        Name = ((string?)route.Attribute("Name") ?? "").Trim(),
+                        Enabled = ParseBoolean((string?)route.Attribute("Enabled"), false),
+                        Wp = ((string?)route.Attribute("WP") ?? "").Trim(),
+                        Tsf = ((string?)route.Attribute("TSF") ?? "").Trim(),
+                        Sm = ((string?)route.Attribute("SM") ?? "").Trim(),
+                        Aoi = ((string?)route.Attribute("AOI") ?? "").Trim(),
+                        MiddleTsb = ((string?)route.Attribute("MTSB") ?? "").Trim(),
+                        Ivp = ((string?)route.Attribute("IVP") ?? "").Trim(),
+                        ReturnTsb = ((string?)route.Attribute("ReturnTSB") ?? "").Trim()
+                    })
+                    .Where(route => !string.IsNullOrWhiteSpace(route.Name))
+                    .ToArray() ?? Array.Empty<ProductionSimulationRouteConfig>();
+
+                var scenarios = element.Element("Scenarios")?.Elements("Scenario")
+                    .Select(scenario => new ProductionSimulationScenarioConfig
+                    {
+                        Name = ((string?)scenario.Attribute("Name") ?? "").Trim(),
+                        Weight = int.TryParse((string?)scenario.Attribute("Weight"), out int weight) && weight > 0 ? weight : 0
+                    })
+                    .Where(scenario => !string.IsNullOrWhiteSpace(scenario.Name) && scenario.Weight > 0)
+                    .ToArray() ?? Array.Empty<ProductionSimulationScenarioConfig>();
+
+                int minDelay = ParsePositiveInteger((string?)element.Attribute("InterCycleDelayMinSeconds"), 5);
+                int maxDelay = ParsePositiveInteger((string?)element.Attribute("InterCycleDelayMaxSeconds"), 15);
+                return new ProductionSimulationConfig
+                {
+                    Enabled = ParseBoolean((string?)element.Attribute("Enabled"), false),
+                    StartDelaySeconds = ParsePositiveInteger((string?)element.Attribute("StartDelaySeconds"), 10),
+                    InterCycleDelayMinSeconds = Math.Min(minDelay, maxDelay),
+                    InterCycleDelayMaxSeconds = Math.Max(minDelay, maxDelay),
+                    RandomSeed = int.TryParse((string?)element.Attribute("RandomSeed"), out int seed) ? seed : null,
+                    Routes = routes,
+                    Scenarios = scenarios
+                };
+            }
+            catch
+            {
+                return new ProductionSimulationConfig();
+            }
+        }
+
+        private static FeierabendSimulationConfig LoadFeierabendSimulation()
+        {
+            try
+            {
+                XElement? element = BaseXml.Value?.Root?.Element("FeierabendSimulation");
+                if (element is null) return new FeierabendSimulationConfig();
+                return new FeierabendSimulationConfig
+                {
+                    Active = ParseBoolean((string?)element.Attribute("Active"), false),
+                    InitialWelleFrames = Math.Clamp(ParsePositiveInteger((string?)element.Attribute("InitialWelleFrames"), 2), 1, 100),
+                    InitialFluxerFrames = Math.Clamp(ParsePositiveInteger((string?)element.Attribute("InitialFluxerFrames"), 3), 1, 100),
+                    StepDelayMs = Math.Clamp(ParsePositiveInteger((string?)element.Attribute("StepDelayMs"), 2000), 100, 60000)
+                };
+            }
+            catch
+            {
+                return new FeierabendSimulationConfig();
             }
         }
 

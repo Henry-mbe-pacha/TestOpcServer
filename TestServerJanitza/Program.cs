@@ -408,6 +408,22 @@ namespace TestServerJanitza
             get => ReadField(nameof(Mode), "RUN");
             set => WriteField(nameof(Mode), value);
         }
+
+        // Henry: ADDED 2026-09-01 — Feierabend is installation-wide, so its SPS handshake
+        // belongs to DeviceStatus rather than any individual WP/TS/SM station structure.
+        public bool bFeierabendTrigger
+        {
+            get => ReadField(nameof(bFeierabendTrigger), false);
+            set => WriteField(nameof(bFeierabendTrigger), value);
+        }
+
+        // Henry: ADDED 2026-09-01 — PaVis sets this only after Fluxer and Welle are proven
+        // empty; the SPS consumes it and resets it after the physical stop is accepted.
+        public bool bFeierabendFreigabe
+        {
+            get => ReadField(nameof(bFeierabendFreigabe), false);
+            set => WriteField(nameof(bFeierabendFreigabe), value);
+        }
     }
 
     [OpcDataType("JanitzaWpStation", "urn:janitza-test-server")]
@@ -518,6 +534,10 @@ namespace TestServerJanitza
 
         public OpcDataVariableNode DeviceStatusNode { get; private set; } = null!;
         public OpcDataVariableNode<string> DeviceStatusModeNode { get; private set; } = null!;
+        // Henry: ADDED 2026-09-01 — direct scalar nodes mirror DeviceStatus fields because
+        // PaVis reads/writes Omron structure members by their dot-notation NodeId.
+        public OpcDataVariableNode<bool> FeierabendTriggerNode { get; private set; } = null!;
+        public OpcDataVariableNode<bool> FeierabendFreigabeNode { get; private set; } = null!;
         public OpcDataVariableNode<bool> ToggleNode { get; private set; } = null!;
         public Dictionary<string, StationNodes> Stations { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -533,6 +553,22 @@ namespace TestServerJanitza
             {
                 try
                 {
+                    // Henry: ADDED 2026-09-01 — Feierabend uses direct DeviceStatus member
+                    // node writes. Mirror LS acknowledgements back into the diagnostic structure.
+                    if (ReferenceEquals(token.Node, FeierabendTriggerNode) ||
+                        ReferenceEquals(token.Node, FeierabendFreigabeNode))
+                    {
+                        var directValue = token.Value?.Value;
+                        var value = directValue is bool boolValue && boolValue;
+                        var fieldName = ReferenceEquals(token.Node, FeierabendTriggerNode)
+                            ? "bFeierabendTrigger"
+                            : "bFeierabendFreigabe";
+                        var deviceStatus = (OpcDataObject)DeviceStatusNode.Value;
+                        Program.SetFieldValue(deviceStatus, fieldName, value);
+                        Program.WriteDiagnostics($"DeviceStatus AfterWrite field={fieldName} value={value}");
+                        continue;
+                    }
+
                     var station = Stations.Values.FirstOrDefault(x =>
                         ReferenceEquals(token.Node, x.Node) ||
                         x.FieldNodes.Values.Any(node => ReferenceEquals(token.Node, node)));
@@ -593,10 +629,16 @@ namespace TestServerJanitza
 
             var deviceStatus = CreateStructuredValue<DeviceStatusData>();
             deviceStatus["Mode"].Value = "RUN";
+            deviceStatus["bFeierabendTrigger"].Value = false;
+            deviceStatus["bFeierabendFreigabe"].Value = false;
             DeviceStatusNode = new OpcDataVariableNode("DeviceStatus", deviceStatus);
             yield return DeviceStatusNode;
             DeviceStatusModeNode = new OpcDataVariableNode<string>("DeviceStatus.Mode", "RUN");
             yield return DeviceStatusModeNode;
+            FeierabendTriggerNode = new OpcDataVariableNode<bool>("DeviceStatus.bFeierabendTrigger", false);
+            yield return FeierabendTriggerNode;
+            FeierabendFreigabeNode = new OpcDataVariableNode<bool>("DeviceStatus.bFeierabendFreigabe", false);
+            yield return FeierabendFreigabeNode;
 
             ToggleNode = new OpcDataVariableNode<bool>("bLeitsystemToggleBit", false);
             yield return ToggleNode;
@@ -733,6 +775,17 @@ namespace TestServerJanitza
         // Henry: F7 selects one explicit full-cycle scenario; F1 executes it. Keep the
         // production-safe AOI-OK route as the default after every simulator restart.
         private static AutoCycleScenario SelectedAutoCycleScenario = AutoCycleScenario.NominalAoiOk;
+        // Henry: ADDED 2026-09-01 — continuous production stays sequential because F1 still
+        // contains shared legacy carrier state. One automatic frame at a time is intentional.
+        private static Task? ProductionSimulationTask;
+        private static bool ProductionSimulationPaused;
+        private static bool ProductionSimulationStopRequested;
+        private static bool? AutoCycleLastResult;
+        private static string AutoCycleLastError = "";
+        private static int ProductionSimulationOkCount;
+        private static int ProductionSimulationNokCount;
+        private static int ProductionSimulationTestModeCount;
+        private static int ProductionSimulationAbortedCount;
         private static readonly string DiagnosticsLogPath = Path.Combine(AppContext.BaseDirectory, "sim_diagnostics.log");
         // Henry: OPC callbacks and the redirected SEHO stdout/stderr callbacks run concurrently.
         // Serialize diagnostics writes so the log can never terminate the simulator with ERROR_SHARING_VIOLATION.
@@ -844,6 +897,22 @@ namespace TestServerJanitza
                             break;
                         case 'M':
                             ToggleMode(janitzaMgr, server);
+                            break;
+                        // Henry: ADDED 2026-09-01 — Ctrl+F8/F9 model the two SPS-owned
+                        // handshake actions without colliding with selected-station F8/F9 tests.
+                        case var _ when key.Key == ConsoleKey.F8 && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            _ = StartFeierabendTestAsync(janitzaMgr, server);
+                            break;
+                        case var _ when key.Key == ConsoleKey.F9 && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            SetFeierabendFreigabe(janitzaMgr, server, false);
+                            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] DeviceStatus.bFeierabendFreigabe -> False (SPS acknowledgement)");
+                            break;
+                        // Henry: Ctrl modifiers preserve legacy single-key station selectors.
+                        case var _ when key.Key == ConsoleKey.P && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            StartOrPauseProductionSimulation(janitzaMgr, server, runtime);
+                            break;
+                        case var _ when key.Key == ConsoleKey.O && key.Modifiers.HasFlag(ConsoleModifiers.Control):
+                            RequestProductionSimulationStop();
                             break;
                         case 'Q':
                             Console.WriteLine("Stopping server...");
@@ -1190,14 +1259,20 @@ namespace TestServerJanitza
                                                            JanitzaNodeManager manager,
                                                            OpcServer server,
                                                            SimulationRuntime runtime,
-                                                           AutoCycleScenario scenario)
+                                                           AutoCycleScenario scenario,
+                                                           AutoCycleRoute? configuredRoute = null)
         {
-            if (!TryResolveAutoCycleRoute(wpStation, manager, out var route, out var rejectReason))
+            AutoCycleRoute? route = configuredRoute;
+            if (route is null && !TryResolveAutoCycleRoute(wpStation, manager, out route, out var rejectReason))
             {
                 Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {wpStation.Name} -> F1 nominal cycle rejected: {rejectReason}");
+                AutoCycleLastResult = false;
+                AutoCycleLastError = rejectReason;
                 return;
             }
 
+            AutoCycleLastResult = null;
+            AutoCycleLastError = "";
             AutoNominalCycleRunning = true;
             try
             {
@@ -1380,6 +1455,9 @@ namespace TestServerJanitza
                 // Henry: Janitza THT no longer receives bEinlaufAOI/bTriggerP/bSensorP
                 // from SPS. F1 must exercise the real BOARD_REQUEST transport instead
                 // of silently testing the obsolete intermediate-position helper.
+                // Henry: Capture the durable AOI-result sequence before BOARD_REQUEST. LastEvent
+                // is only display text and can be overwritten by the camera ALIVE heartbeat.
+                long aoiResultSequenceBeforeRequest = GetAoiResultSequence(runtime, route.Aoi.Name);
                 var boardRequest = await runtime.AptoolCamera
                     .SendBoardRequestAsync(route.Aoi.Name)
                     .ConfigureAwait(false);
@@ -1391,7 +1469,8 @@ namespace TestServerJanitza
                 Console.WriteLine(
                     $"[{DateTime.Now:HH:mm:ss}] {route.Aoi.Name} -> F1 BOARD_REQUEST sent");
 
-                if (!await WaitForAoiResponseSentAsync(runtime, route.Aoi.Name, 30000))
+                if (!await WaitForAoiResponseSentAsync(runtime, route.Aoi.Name,
+                        aoiResultSequenceBeforeRequest, 30000))
                 {
                     AbortAutoCycle(route.Aoi.Name, "simulated Göpel result was not sent within 30 seconds");
                     return;
@@ -1449,6 +1528,7 @@ namespace TestServerJanitza
                     await Task.Delay(1500);
                     HandleStationAction(route.Ivp, '0', server);
                     await Task.Delay(2500);
+                    AutoCycleLastResult = true;
                     Console.WriteLine(
                         $"[{DateTime.Now:HH:mm:ss}] {route.Ivp.Name} -> F1 cycle completed: " +
                         $"AOI TestMode frame removed and TAG deletion requested | TAG={cycleTag}");
@@ -1526,6 +1606,7 @@ namespace TestServerJanitza
                 Console.WriteLine(
                     $"[{DateTime.Now:HH:mm:ss}] {route.Wp.Name} -> F1 nominal cycle completed: " +
                     $"scenario={scenario} -> origin WP return | TAG={cycleTag}");
+                AutoCycleLastResult = true;
             }
             finally
             {
@@ -1533,6 +1614,11 @@ namespace TestServerJanitza
                 // several stations. Clear only simulator-owned inputs; LS outputs such as
                 // bFreigabe and iRichtung remain under LS control.
                 CleanupAutoNominalCycleInputs(route, server);
+                if (AutoCycleLastResult is null)
+                {
+                    AutoCycleLastResult = false;
+                    AutoCycleLastError = "cycle ended without a completion confirmation";
+                }
                 AutoNominalCycleRunning = false;
             }
         }
@@ -1887,10 +1973,16 @@ namespace TestServerJanitza
             WriteDiagnostics("F1 cleanup completed: simulator inputs and route RFID slots cleared");
         }
 
-        // Henry: BOARD_REQUEST only proves that the telegram was sent. Wait until the simulated
-        // Göpel client has actually produced its Command-1 result before moving the carrier on.
+        // Henry: BOARD_REQUEST only proves that the telegram was sent. Wait for the durable
+        // per-station AOI result sequence, not LastEvent which ALIVE may overwrite at any time.
+        private static long GetAoiResultSequence(SimulationRuntime runtime, string stationName)
+            => runtime.AptoolCamera.GetSnapshots()
+                .FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase))
+                ?.AoiResultSequence ?? 0;
+
         private static async Task<bool> WaitForAoiResponseSentAsync(SimulationRuntime runtime,
                                                                     string stationName,
+                                                                    long previousSequence,
                                                                     int timeoutMs)
         {
             var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -1898,11 +1990,11 @@ namespace TestServerJanitza
             {
                 var snapshot = runtime.AptoolCamera.GetSnapshots()
                     .FirstOrDefault(x => x.StationName.Equals(stationName, StringComparison.OrdinalIgnoreCase));
-                if (snapshot is not null &&
-                    snapshot.LastEvent.StartsWith("response ", StringComparison.OrdinalIgnoreCase))
+                if (snapshot is not null && snapshot.AoiResultSequence > previousSequence)
                 {
                     Console.WriteLine(
-                        $"[{DateTime.Now:HH:mm:ss}] {stationName} -> F1 simulated Göpel result sent: {snapshot.LastEvent}");
+                        $"[{DateTime.Now:HH:mm:ss}] {stationName} -> F1 simulated Göpel result sent " +
+                        $"(AOI sequence {snapshot.AoiResultSequence}): {snapshot.LastEvent}");
                     return true;
                 }
 
@@ -1945,8 +2037,217 @@ namespace TestServerJanitza
 
         private static void AbortAutoCycle(string stationName, string reason)
         {
+            // Henry: ADDED 2026-09-01 — the continuous scheduler records an abort only after
+            // the existing F1 engine declares one; it never invents a successful cycle.
+            AutoCycleLastResult = false;
+            AutoCycleLastError = reason;
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {stationName} -> F1 nominal cycle aborted: {reason}");
             WriteDiagnostics($"F1 nominal cycle aborted station={stationName} reason={reason}");
+        }
+
+        // Henry: ADDED 2026-09-01 — starts, pauses and stops only the scheduler. Ctrl+O never
+        // interrupts a carrier already in F1; that carrier keeps its normal LS handshakes.
+        private static void StartOrPauseProductionSimulation(JanitzaNodeManager manager, OpcServer server,
+                                                              SimulationRuntime runtime)
+        {
+            var config = SimulationConfig.ProductionSimulation;
+            if (!config.Enabled)
+            {
+                Console.WriteLine("Production simulation rejected: set ProductionSimulation Enabled=\"true\" in Base.xml and restart TestServer.");
+                return;
+            }
+            if (!SimulationConfig.ProfileRun.Equals("local", StringComparison.OrdinalIgnoreCase) || !SimulationConfig.SimulateOpcSps)
+            {
+                Console.WriteLine("Production simulation rejected: it is allowed only with ProfileRun=local and simulated OPC SPS.");
+                return;
+            }
+            if (config.Routes.All(route => !route.Enabled) || config.Scenarios.Count == 0)
+            {
+                Console.WriteLine("Production simulation rejected: configure at least one enabled Route and one weighted Scenario.");
+                return;
+            }
+            if (ProductionSimulationTask is { IsCompleted: false })
+            {
+                ProductionSimulationPaused = !ProductionSimulationPaused;
+                Console.WriteLine(ProductionSimulationPaused
+                    ? "Production simulation paused after the current cycle. Press Ctrl+P to resume."
+                    : "Production simulation resumed.");
+                return;
+            }
+            if (AutoNominalCycleRunning)
+            {
+                Console.WriteLine("Production simulation rejected: a manual F1 cycle is still running.");
+                return;
+            }
+
+            ProductionSimulationPaused = false;
+            ProductionSimulationStopRequested = false;
+            ProductionSimulationOkCount = 0;
+            ProductionSimulationNokCount = 0;
+            ProductionSimulationTestModeCount = 0;
+            ProductionSimulationAbortedCount = 0;
+            ProductionSimulationTask = RunProductionSimulationAsync(manager, server, runtime, config);
+            Console.WriteLine("Production simulation STARTING. Press Ctrl+P to pause/resume; Ctrl+O to stop after the current cycle.");
+        }
+
+        private static void RequestProductionSimulationStop()
+        {
+            if (ProductionSimulationTask is not { IsCompleted: false })
+            {
+                Console.WriteLine("Production simulation is not running.");
+                return;
+            }
+            ProductionSimulationStopRequested = true;
+            ProductionSimulationPaused = false;
+            Console.WriteLine("Production simulation STOPPING after the current cycle.");
+        }
+
+        private static async Task RunProductionSimulationAsync(JanitzaNodeManager manager, OpcServer server,
+                                                                SimulationRuntime runtime, ProductionSimulationConfig config)
+        {
+            var random = config.RandomSeed.HasValue ? new Random(config.RandomSeed.Value) : new Random();
+            Console.WriteLine($"Production simulation waiting {config.StartDelaySeconds}s before first cycle.");
+            if (!await WaitForProductionSimulationAsync(TimeSpan.FromSeconds(config.StartDelaySeconds))) return;
+
+            long sequence = 0;
+            try
+            {
+                while (!ProductionSimulationStopRequested)
+                {
+                    while (ProductionSimulationPaused && !ProductionSimulationStopRequested)
+                    {
+                        await Task.Delay(250);
+                    }
+                    if (ProductionSimulationStopRequested) break;
+
+                    var enabledRoutes = config.Routes.Where(route => route.Enabled).ToArray();
+                    var routeConfig = enabledRoutes[random.Next(enabledRoutes.Length)];
+                    if (!TryResolveConfiguredAutoCycleRoute(routeConfig, manager, out var route, out var routeError))
+                    {
+                        ProductionSimulationPaused = true;
+                        ProductionSimulationAbortedCount++;
+                        Console.WriteLine($"Production simulation PAUSED: route {routeConfig.Name} is invalid: {routeError}");
+                        WriteProductionSimulationRun(++sequence, routeConfig.Name, "", "", "ABORTED", 0, routeError);
+                        continue;
+                    }
+
+                    var scenario = PickProductionScenario(config.Scenarios, random);
+                    if (scenario is null)
+                    {
+                        ProductionSimulationPaused = true;
+                        Console.WriteLine("Production simulation PAUSED: no configured scenario name maps to an F1 scenario.");
+                        continue;
+                    }
+
+                    AutoCycleLastResult = null;
+                    AutoCycleLastError = "";
+                    var startedUtc = DateTime.UtcNow;
+                    Console.WriteLine($"Production simulation cycle {sequence + 1}: route={routeConfig.Name} scenario={scenario.Value}");
+                    await RunAutoNominalCycleAsync(route!.Wp, manager, server, runtime, scenario.Value, route);
+                    var durationMs = (long)(DateTime.UtcNow - startedUtc).TotalMilliseconds;
+                    string result = AutoCycleLastResult == true ? "COMPLETED" : "ABORTED";
+                    string tag = LastReleasedWpTag ?? "";
+                    if (AutoCycleLastResult == true)
+                    {
+                        if (scenario == AutoCycleScenario.AoiTestMode) ProductionSimulationTestModeCount++;
+                        else if (scenario == AutoCycleScenario.AoiNokIvpNok) ProductionSimulationNokCount++;
+                        else ProductionSimulationOkCount++;
+                    }
+                    else
+                    {
+                        ProductionSimulationAbortedCount++;
+                        ProductionSimulationPaused = true;
+                        Console.WriteLine($"Production simulation PAUSED after cycle failure: {AutoCycleLastError}");
+                    }
+                    WriteProductionSimulationRun(++sequence, routeConfig.Name, tag, scenario.Value.ToString(), result,
+                                                 durationMs, AutoCycleLastError);
+                    Console.WriteLine($"Production simulation counts: OK={ProductionSimulationOkCount} NOK={ProductionSimulationNokCount} TestMode={ProductionSimulationTestModeCount} Aborted={ProductionSimulationAbortedCount}");
+
+                    if (!AutoCycleLastResult.GetValueOrDefault() || ProductionSimulationStopRequested) continue;
+                    int delay = random.Next(config.InterCycleDelayMinSeconds, config.InterCycleDelayMaxSeconds + 1);
+                    if (!await WaitForProductionSimulationAsync(TimeSpan.FromSeconds(delay))) break;
+                }
+            }
+            finally
+            {
+                Console.WriteLine("Production simulation STOPPED.");
+            }
+        }
+
+        // Henry: pause and stop remain responsive even while the scheduler waits between frames.
+        private static async Task<bool> WaitForProductionSimulationAsync(TimeSpan duration)
+        {
+            var until = DateTime.UtcNow.Add(duration);
+            while (DateTime.UtcNow < until)
+            {
+                if (ProductionSimulationStopRequested) return false;
+                if (ProductionSimulationPaused)
+                {
+                    await Task.Delay(250);
+                    until = until.AddMilliseconds(250);
+                    continue;
+                }
+                await Task.Delay(250);
+            }
+            return !ProductionSimulationStopRequested;
+        }
+
+        private static AutoCycleScenario? PickProductionScenario(IReadOnlyList<ProductionSimulationScenarioConfig> configured,
+                                                                   Random random)
+        {
+            var options = configured.Select(config => new { Config = config, Scenario = ParseAutoCycleScenario(config.Name) })
+                .Where(item => item.Scenario.HasValue && item.Config.Weight > 0).ToArray();
+            int total = options.Sum(item => item.Config.Weight);
+            if (total <= 0) return null;
+            int selected = random.Next(total);
+            foreach (var option in options)
+            {
+                selected -= option.Config.Weight;
+                if (selected < 0) return option.Scenario;
+            }
+            return options[^1].Scenario;
+        }
+
+        private static AutoCycleScenario? ParseAutoCycleScenario(string name)
+            => Enum.TryParse<AutoCycleScenario>(name, true, out var scenario) ? scenario : null;
+
+        // Henry: ProductionSimulation routes are read as a whole so the test configuration can
+        // choose exactly which SM/AOI/IVP line is active instead of relying on F1's name fallback.
+        private static bool TryResolveConfiguredAutoCycleRoute(ProductionSimulationRouteConfig config,
+                                                                JanitzaNodeManager manager, out AutoCycleRoute? route,
+                                                                out string error)
+        {
+            route = null;
+            error = "";
+            if (!manager.Stations.TryGetValue(config.Wp, out var wp) || wp.Kind != StationKind.WP) { error = $"WP {config.Wp} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.Tsf, out var tsf) || tsf.Kind != StationKind.TS) { error = $"TSF {config.Tsf} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.Sm, out var sm) || !IsSmStation(sm)) { error = $"SM {config.Sm} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.Aoi, out var aoi) || !IsAoiStation(aoi)) { error = $"AOI {config.Aoi} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.MiddleTsb, out var mtsb) || mtsb.Kind != StationKind.TS) { error = $"MTSB {config.MiddleTsb} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.Ivp, out var ivp) || !IsIvpStation(ivp)) { error = $"IVP {config.Ivp} missing or invalid"; return false; }
+            if (!manager.Stations.TryGetValue(config.ReturnTsb, out var returnTsb) || returnTsb.Kind != StationKind.TS) { error = $"ReturnTSB {config.ReturnTsb} missing or invalid"; return false; }
+            route = new AutoCycleRoute { Wp = wp, Tsf = tsf, Sm = sm, Aoi = aoi, MiddleTsb = mtsb, Ivp = ivp, ReturnTsb = returnTsb };
+            return true;
+        }
+
+        // Henry: This is TestServer evidence only, never the LS Cockpit JSONL. It makes a
+        // simulator run traceable without changing or polluting production data semantics.
+        private static void WriteProductionSimulationRun(long sequence, string route, string tag, string scenario,
+                                                         string result, long durationMs, string error)
+        {
+            try
+            {
+                string folder = Path.Combine(AppContext.BaseDirectory, "Logs", "ProductionSimulation");
+                Directory.CreateDirectory(folder);
+                string file = Path.Combine(folder, "runs.csv");
+                if (!File.Exists(file)) File.AppendAllText(file, "utc,sequence,route,tag_id,scenario,result,duration_ms,error" + Environment.NewLine);
+                string Clean(string value) => "\"" + (value ?? "").Replace("\"", "\"\"").Replace("\r", " ").Replace("\n", " ") + "\"";
+                File.AppendAllText(file, string.Join(",", DateTime.UtcNow.ToString("O"), sequence.ToString(), Clean(route), Clean(tag), Clean(scenario), Clean(result), durationMs.ToString(), Clean(error)) + Environment.NewLine);
+            }
+            catch (Exception ex)
+            {
+                WriteDiagnostics("Production simulation run journal failed: " + ex.Message);
+            }
         }
 
         // Henry: Resolve the entire physical route once at cycle start. The return TSB carries
@@ -2077,6 +2378,49 @@ namespace TestServerJanitza
             var nextMode = GetDeviceMode(manager) == "RUN" ? "STOP" : "RUN";
             SetDeviceMode(manager, server, nextMode);
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] DeviceStatus.Mode -> {nextMode}");
+        }
+
+        // Henry: ADDED 2026-09-01 — publish both the structured DeviceStatus field and its
+        // direct scalar OPC node, matching the two access patterns used by PaVis.
+        private static void SetFeierabendTrigger(JanitzaNodeManager manager, OpcServer server, bool value)
+        {
+            var deviceStatus = (OpcDataObject)manager.DeviceStatusNode.Value;
+            SetFieldValue(deviceStatus, "bFeierabendTrigger", value);
+            manager.DeviceStatusNode.ApplyChanges(server.SystemContext);
+            manager.FeierabendTriggerNode.Value = value;
+            manager.FeierabendTriggerNode.ApplyChanges(server.SystemContext);
+        }
+
+        // Henry: ADDED 2026-09-01 — the remote occupancy drain is armed before the SPS trigger
+        // so LS always sees non-zero Welle/Fluxer counters at the start of a controlled test.
+        private static async Task StartFeierabendTestAsync(JanitzaNodeManager manager, OpcServer server)
+        {
+            var simulation = SimulationConfig.FeierabendSimulation;
+            if (simulation.Active)
+            {
+                var result = await SehoBdeSimulationClient
+                    .StartFeierabendDrainAsync(SimulationConfig.SehoBdeSimulation, simulation)
+                    .ConfigureAwait(false);
+                if (!result.Success)
+                {
+                    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Feierabend test rejected: TestServerSEHO counter drain was not armed: {result.Detail}");
+                    return;
+                }
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Feierabend counter drain armed: {result.Detail}");
+            }
+            SetFeierabendTrigger(manager, server, true);
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] DeviceStatus.bFeierabendTrigger -> True (SPS request)");
+        }
+
+        // Henry: ADDED 2026-09-01 — this represents only the SPS reset after it accepted the
+        // LS release. The simulator never writes Freigabe=True; that remains LS ownership.
+        private static void SetFeierabendFreigabe(JanitzaNodeManager manager, OpcServer server, bool value)
+        {
+            var deviceStatus = (OpcDataObject)manager.DeviceStatusNode.Value;
+            SetFieldValue(deviceStatus, "bFeierabendFreigabe", value);
+            manager.DeviceStatusNode.ApplyChanges(server.SystemContext);
+            manager.FeierabendFreigabeNode.Value = value;
+            manager.FeierabendFreigabeNode.ApplyChanges(server.SystemContext);
         }
 
         private static void ApplyStationChanges(StationNodes station, OpcServer server)
@@ -2665,9 +3009,10 @@ namespace TestServerJanitza
                         SetFieldValue(wpReturnData, "bTrigger", true);
                         ApplyStationChanges(station, server);
                         PrintWpState(station, $"return from tag {LastReleasedWpTag} -> bSensor=True, bTrigger=True");
-                        _ = AutoResetNodeAsync(station, server, 1500,
-                            data => SetFieldValue(data, "bTrigger", false),
-                            "WP return auto-reset -> bTrigger=False");
+                        // Henry: Keep the simulated WP-return trigger latched until LS consumes it.
+                        // A fixed 1.5 s pulse was occasionally missed while the legacy WP loop was
+                        // between polls, causing a false F1 timeout although the frame was present.
+                        _ = ResetWpReturnTriggerAfterLsAckAsync(station, server);
                         break;
                     }
 
@@ -2975,6 +3320,30 @@ namespace TestServerJanitza
             }
         }
 
+        // Henry: A return frame is a SPS/LS handshake, not a short pushbutton pulse. Keep
+        // bTrigger high until LS resets it after accepting bSensor+bTrigger; retain a bounded
+        // fallback so a disconnected LS cannot leave a simulator input latched forever.
+        private static async Task ResetWpReturnTriggerAfterLsAckAsync(StationNodes station, OpcServer server)
+        {
+            const int acknowledgementTimeoutMs = 10000;
+            var until = DateTime.UtcNow.AddMilliseconds(acknowledgementTimeoutMs);
+
+            while (DateTime.UtcNow < until)
+            {
+                if (!GetFieldValue(GetStationNodeData(station), "bTrigger", true))
+                {
+                    PrintWpState(station, "WP return acknowledged by LS -> bTrigger=False");
+                    return;
+                }
+
+                await Task.Delay(100);
+            }
+
+            SetFieldValue(GetMutableStationData(station), "bTrigger", false);
+            ApplyStationChanges(station, server);
+            PrintWpState(station, "WP return safety timeout -> bTrigger=False");
+        }
+
         private static void ResetStation(StationNodes station, OpcServer server)
         {
             var liveData = GetMutableStationData(station);
@@ -3038,6 +3407,11 @@ namespace TestServerJanitza
             Console.WriteLine();
             Console.WriteLine("Global keys:");
             Console.WriteLine("  [M] Toggle DeviceStatus.Mode RUN/STOP");
+            Console.WriteLine("  [Ctrl+F8] SPS request: DeviceStatus.bFeierabendTrigger=True");
+            Console.WriteLine("  [Ctrl+F9] SPS acknowledgement: bFeierabendFreigabe=False");
+            // Henry: ADDED 2026-09-01 — Ctrl avoids consuming legacy station selector P/O.
+            Console.WriteLine("  [Ctrl+P] Start/pause/resume ProductionSimulation (must be Enabled in Base.xml)");
+            Console.WriteLine("  [Ctrl+O] Stop ProductionSimulation after the current carrier cycle");
             // Henry: ADDED 2026-08-06 — direct physical SEHO test is a global action because it
             // must work without selecting or triggering an OPC/SPS station.
             // Henry: MODIFIED 2026-08-18 — document the final 7+1+8 SEHO protocol; no legacy 2/3 reply is awaited.

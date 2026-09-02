@@ -8,6 +8,32 @@ namespace TestServerJanitza;
 
 internal static class SehoBdeSimulationClient
 {
+    // Henry: ADDED 2026-09-01 — TestServerSEHO owns the Welle/Fluxer OPC nodes, so Janitza
+    // asks it to drain counters before raising the SPS Feierabend request to the LS.
+    public static async Task<(bool Success, string Detail)> StartFeierabendDrainAsync(
+        SehoBdeSimulationConfig config, FeierabendSimulationConfig simulation)
+    {
+        if (!config.Active) return (false, "SehoBdeSimulation control is inactive in Base.xml");
+        try
+        {
+            using var timeout = new CancellationTokenSource(Math.Max(1, config.TimeoutMs));
+            using var client = new TcpClient();
+            await client.ConnectAsync(config.Host, config.Port, timeout.Token).ConfigureAwait(false);
+            using var stream = client.GetStream();
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
+            using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+            await writer.WriteLineAsync($"FEIERABEND;WELLE={simulation.InitialWelleFrames};FLUXER={simulation.InitialFluxerFrames};STEPMS={simulation.StepDelayMs}").ConfigureAwait(false);
+            string? response = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
+            return response is not null && response.StartsWith("OK;FEIERABEND_STARTED", StringComparison.OrdinalIgnoreCase)
+                ? (true, response)
+                : (false, response ?? "FEIERABEND control closed without response");
+        }
+        catch (Exception exception)
+        {
+            return (false, exception.Message);
+        }
+    }
+
     public static async Task<(bool Success, string Detail)> CreateResultAsync(
         SehoBdeSimulationConfig config,
         string tagId)

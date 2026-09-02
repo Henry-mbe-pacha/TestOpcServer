@@ -38,6 +38,7 @@ namespace TestServerJanitza
         public string LastError { get; init; } = "-";
         public bool ReadyForStart2 { get; init; }
         public bool IvpRepairPending { get; init; }
+        public long AoiResultSequence { get; init; }
     }
 
     // Henry: IVP Command 3 only opens an existing GÖPEL Verify dataset. Keep the
@@ -66,6 +67,9 @@ namespace TestServerJanitza
         private string lastError = "-";
         private bool readyForStart2;
         private bool connected;
+        // Henry: Production simulation must retain a durable AOI-result acknowledgement.
+        // LastEvent is display state and ALIVE heartbeats overwrite it before F1 can observe it.
+        private long aoiResultSequence;
         // Henry: keep ALIVE diagnostics lightweight. Synchronous per-heartbeat file
         // writes delayed the next heartbeat and produced false APtool CAM timeouts.
         private int aliveHeartbeatCount;
@@ -127,7 +131,8 @@ namespace TestServerJanitza
                     LastProgram = lastProgram,
                     LastError = lastError,
                     ReadyForStart2 = readyForStart2,
-                    IvpRepairPending = pendingIvpRepair is not null
+                    IvpRepairPending = pendingIvpRepair is not null,
+                    AoiResultSequence = aoiResultSequence
                 };
             }
         }
@@ -521,22 +526,36 @@ namespace TestServerJanitza
                 checkType.Equals("3", StringComparison.OrdinalIgnoreCase);
             if (isIvpVerifyRequest)
             {
-                // Henry: A repaired IVP result contains one positive result per serial.
+                // Henry: IVP must echo the actual Command-3 carrier dataset. Production simulation
+                // allocates new SNno per panel, so using DefaultDmcDataset here would publish a
+                // result for another product and make Cockpit correctly reject the IVP Nutzen.
+                string ivpBaseCode = ExtractBaseCode(parts, baseCodeIndex);
+                string ivpSerialArray = BuildResponseSerialArray(parts, baseCodeIndex, "");
+                string ivpLockArray = BuildResponseLockArray(parts, baseCodeIndex, ivpSerialArray);
+                int ivpSerialCount = ivpSerialArray.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length;
+                if (ivpSerialCount <= 0 || !HasSameArrayLength(ivpLockArray, ivpSerialArray))
+                {
+                    SetEvent($"IVP repair rejected invalid command-3 dataset base={ivpBaseCode}");
+                    TryWriteTrace($"rejected-ivp-command3 request={rawMessage} serials={ivpSerialArray} locks={ivpLockArray}");
+                    return;
+                }
+
+                // Henry: A repaired IVP result contains one result for each received serial.
                 // Do not answer Command 3 here; F6 represents the worker confirmation.
                 string repairedResults = activeIvpRepairScenario == IvpRepairResultScenario.Ok
-                    ? BuildUniformResultArray(serialArray, "1")
-                    : BuildFirstNokResultArray(serialArray);
+                    ? BuildUniformResultArray(ivpSerialArray, "1")
+                    : BuildFirstNokResultArray(ivpSerialArray);
                 string command1Response =
-                    $"#;{cameraName};{userId};PRG={program};1;BaseCode={baseCode};{serialArray};{lockArray};{repairedResults};#";
+                    $"#;{cameraName};{userId};PRG={program};1;BaseCode={ivpBaseCode};{ivpSerialArray};{ivpLockArray};{repairedResults};#";
                 lock (stateLock)
                 {
                     pendingIvpRepair = new PendingIvpRepair
                     {
                         Response = command1Response,
                         Program = program,
-                        BaseCode = baseCode
+                        BaseCode = ivpBaseCode
                     };
-                    lastEvent = $"IVP repair pending program={program} base={baseCode}";
+                    lastEvent = $"IVP repair pending program={program} base={ivpBaseCode}";
                 }
                 TryWriteTrace($"stored-ivp-command3 request={rawMessage} pending-response={command1Response}");
                 return;
@@ -578,6 +597,15 @@ namespace TestServerJanitza
             await WriteMessageAsync(stream, response, cancellationToken).ConfigureAwait(false);
             TryWriteTrace($"sent-response {response}");
 
+            // Henry: Count only final AOI Command-1 results. F1 captures this value before
+            // BOARD_REQUEST and waits for it to advance, so heartbeats cannot cause a false abort.
+            if (isBoardDataResponse)
+            {
+                lock (stateLock)
+                {
+                    aoiResultSequence++;
+                }
+            }
             SetEvent($"response {program} type={responseCheckType} -> {part} ({(isSuccess ? "OK" : "FAIL")})");
         }
 

@@ -35,6 +35,48 @@
 	<ProfileRun>local</ProfileRun>
   -->
   <ProfileRun>local</ProfileRun>
+  <!-- Henry: ADDED 2026-09-01 — optional sequential production simulation. Keep Disabled by
+       default: it may only run against the local OPC/RFID test installation. Routes are explicit
+       so enabling a different physical path never relies on station-name guessing. -->
+  <ProductionSimulation Enabled="false"
+                        StartDelaySeconds="10"
+                        InterCycleDelayMinSeconds="5"
+                        InterCycleDelayMaxSeconds="15"
+                        RandomSeed="">
+    <Routes>
+      <Route Name="Line1_AP1"
+             Enabled="true"
+             WP="T1L1L_WPL4"
+             TSF="T1L1L_TSFM1"
+             SM="T1L0M_SMM1"
+             AOI="T1L0M_AOIM1"
+             MTSB="T1L1M_TSBM1"
+             IVP="T1L1M_IVPM1"
+             ReturnTSB="T1L1L_TSBM4" />
+      <Route Name="Line2_AP2"
+             Enabled="false"
+             WP="T2L1R_WPL1"
+             TSF="T2L1R_TSFM1"
+             SM="T2L0M_SMM1"
+             AOI="T2L0M_AOIM1"
+             MTSB="T2L1M_TSBM1"
+             IVP="T2L1M_IVPM1"
+             ReturnTSB="T2L1R_TSBM1" />
+    </Routes>
+    <Scenarios>
+      <Scenario Name="NominalAoiOk" Weight="60" />
+      <Scenario Name="AoiNokIvpOk" Weight="25" />
+      <Scenario Name="AoiNokIvpNok" Weight="10" />
+      <Scenario Name="AoiTestMode" Weight="5" />
+    </Scenarios>
+  </ProductionSimulation>
+  <!-- Henry: ADDED 2026-09-01 — Ctrl+F8 sends the controlled counter drain command to
+       TestServerSEHO first, then raises the real SPS Feierabend trigger. Keep inactive until
+       the LS Feierabend test is explicitly being run. -->
+  <FeierabendSimulation Active="false"
+                         InitialWelleFrames="2"
+                         InitialFluxerFrames="3"
+                         StepDelayMs="2000" />
   <Network>
     <!--
       SimBindIp = IP address used by simulator-hosted servers:
